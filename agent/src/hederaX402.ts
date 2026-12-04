@@ -30,7 +30,7 @@ import { createPublicClient, defineChain, http, type Address, type Hex } from "v
 import { HONESTY_BOND_VAULT_ABI } from "./abis.js";
 import { TIMEOUTS_MS, type AgentConfig } from "./config.js";
 import type { AgentDatabase } from "./db.js";
-import { errorMessage, hashscanTxUrl, withTimeout } from "./utils.js";
+import { TimeoutError, errorMessage, hashscanTxUrl, withTimeout } from "./utils.js";
 
 export const hederaTestnetChain = defineChain({
   id: 296,
@@ -43,7 +43,6 @@ export const hederaTestnetChain = defineChain({
 export function parseHederaPrivateKey(raw: string): PrivateKey {
   const trimmed = raw.trim();
   const noPrefix = trimmed.startsWith("0x") ? trimmed.slice(2) : trimmed;
-  // Standard 32-byte raw ECDSA secp256k1 key (matches Foundry EVM deployer key)
   if (/^[0-9a-fA-F]{64}$/.test(noPrefix)) {
     return PrivateKey.fromStringECDSA(noPrefix);
   }
@@ -61,6 +60,7 @@ export interface X402Challenge {
 
 export interface X402SettlementResult {
   ok: boolean;
+  infraError?: boolean;
   reason?: string;
   transactionId?: string;
   payer?: string;
@@ -115,6 +115,11 @@ export interface HederaAdapter {
 }
 
 const ESTIMATED_HCS_SUBMIT_TINYBAR = 100_000; // ~0.001 HBAR ($0.0001)
+const INFRA_ERROR_REASONS = new Set([
+  "unexpected_verify_error",
+  "unexpected_settle_error",
+  "settlement_pending",
+]);
 
 /**
  * Production Hedera x402 + HCS adapter using `@x402/hedera` v2.33.0 and its re-exported Hiero primitives.
@@ -245,67 +250,73 @@ export class HederaX402Service implements HederaAdapter {
     try {
       paymentPayload = this.decodePayload(params.paymentHeader);
     } catch (err) {
-      return { ok: false, reason: `malformed_payment_signature: ${errorMessage(err)}` };
+      return { ok: false, infraError: false, reason: `malformed_payment_signature: ${errorMessage(err)}` };
     }
 
     // Strict (scheme, network, asset, payTo, amount >= quote) validation [aa_eip7702_ai_agents-p4-006]
     const accepted = paymentPayload.accepted;
     if (!accepted) {
-      return { ok: false, reason: "missing_accepted_requirements" };
+      return { ok: false, infraError: false, reason: "missing_accepted_requirements" };
     }
     if (accepted.scheme !== "exact" || accepted.network !== HEDERA_TESTNET_CAIP2) {
       return {
         ok: false,
+        infraError: false,
         reason: `unsupported_scheme_or_network: ${accepted.scheme}@${accepted.network}`,
       };
     }
     if (accepted.asset !== HBAR_ASSET_ID) {
-      return { ok: false, reason: `unsupported_asset: ${accepted.asset}` };
+      return { ok: false, infraError: false, reason: `unsupported_asset: ${accepted.asset}` };
     }
     if (accepted.payTo !== this.payToAccountId) {
-      return { ok: false, reason: `invalid_pay_to: ${accepted.payTo}` };
+      return { ok: false, infraError: false, reason: `invalid_pay_to: ${accepted.payTo}` };
     }
 
     let paidAmount: bigint;
     try {
       paidAmount = BigInt(accepted.amount);
     } catch {
-      return { ok: false, reason: "invalid_amount_format" };
+      return { ok: false, infraError: false, reason: "invalid_amount_format" };
     }
     if (paidAmount < BigInt(params.minAmountTinybar)) {
       return {
         ok: false,
+        infraError: false,
         reason: `insufficient_payment_amount: got ${paidAmount}, required >= ${params.minAmountTinybar}`,
       };
     }
 
-    // Align requirements.amount with accepted.amount when payer paid >= current quote
     const effectiveRequirements: PaymentRequirements = {
       ...params.expectedRequirements,
       amount: accepted.amount,
     };
 
     try {
-      const result = await withTimeout(
+      return await withTimeout(
         async () => {
           const verifyRes = await this.facilitator.verify(paymentPayload, effectiveRequirements);
           if (!verifyRes.isValid) {
+            const reason = verifyRes.invalidReason ?? verifyRes.invalidMessage ?? "verification_failed";
             return {
               ok: false as const,
-              reason: verifyRes.invalidReason ?? verifyRes.invalidMessage ?? "verification_failed",
+              infraError: INFRA_ERROR_REASONS.has(reason),
+              reason,
             };
           }
 
           const settleRes = await this.facilitator.settle(paymentPayload, effectiveRequirements);
           if (!settleRes.success || !settleRes.transaction) {
+            const reason = settleRes.errorReason ?? settleRes.errorMessage ?? "settlement_failed";
             return {
               ok: false as const,
-              reason: settleRes.errorReason ?? settleRes.errorMessage ?? "settlement_failed",
+              infraError: INFRA_ERROR_REASONS.has(reason),
+              reason,
             };
           }
 
           return {
             ok: true as const,
+            infraError: false,
             transactionId: settleRes.transaction,
             payer: settleRes.payer ?? verifyRes.payer,
             hashscanUrl: hashscanTxUrl(settleRes.transaction),
@@ -316,9 +327,12 @@ export class HederaX402Service implements HederaAdapter {
         TIMEOUTS_MS.x402Settle,
         "Hedera x402 verify+settle",
       );
-      return result;
     } catch (err) {
-      return { ok: false, reason: `x402_settle_error: ${errorMessage(err)}` };
+      return {
+        ok: false,
+        infraError: err instanceof TimeoutError || true,
+        reason: `x402_settle_error: ${errorMessage(err)}`,
+      };
     }
   }
 
@@ -340,7 +354,6 @@ export class HederaX402Service implements HederaAdapter {
           if (!cents || !hbars || cents <= 0 || hbars <= 0) {
             throw new Error("Invalid Mirror Node exchange rate payload");
           }
-          // cent_equivalent / hbar_equivalent gives USD cents per HBAR -> divide by 100 for USD/HBAR
           return cents / hbars / 100;
         },
         TIMEOUTS_MS.volFeed,

@@ -55,6 +55,9 @@ export interface SignedPassTicket {
   domainSeparator: Hex;
 }
 
+// Deterministic non-production showcase key (never holds funds, never authorized on live HonestyBondVault)
+export const SAFE_SHOWCASE_SIGNER_KEY: Hex = keccak256(toBytes("feepass-ultra-safe-demo-showcase-signer-v1"));
+
 export function slotLabelForId(slotId: number): string {
   return `vip-${slotId}`;
 }
@@ -169,6 +172,8 @@ export async function verifyPassTicketSignature(
 
 export interface SimulateCheatProofResult {
   demoOnly: true;
+  liveSlashArmed: boolean;
+  signerAddress: Address;
   crime: "EQUIVOCATION_DOUBLE_SIGN_SLOT_4";
   hederaChainId: 296;
   vaultAddress: Address;
@@ -181,11 +186,13 @@ export interface SimulateCheatProofResult {
 
 /**
  * Demo-only slash showcase helper for POST /v1/demo/simulate-cheat (Spec §5).
- * Produces two conflicting Slot #4 tickets in a reserved high demo windowId (outside production windows)
- * and encodes the exact calldata for HonestyBondVault.slashEquivocation() on Hedera Testnet (296).
+ * By default signs with SAFE_SHOWCASE_SIGNER_KEY so public internet bots cannot drain the live
+ * 5 HBAR testnet bond before judges view the demo. Setting `liveSlashArmed: true` (via
+ * ALLOW_LIVE_BOND_SLASH_DEMO=true + optional DEMO_CHEAT_TOKEN) arms live PASS_SIGNER_KEY proofs.
  */
 export async function buildSimulateCheatProof(params: {
   signerKey: Hex;
+  liveSlashArmed: boolean;
   hookAddress: Address;
   vaultAddress: Address;
   poolId: Hex;
@@ -194,7 +201,6 @@ export async function buildSimulateCheatProof(params: {
   holderB?: Address;
 }): Promise<SimulateCheatProofResult> {
   const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
-  // Dedicated demo-only window namespace (>= 900_000_000) so it never collides with live production windows
   const demoWindowId = BigInt(900_000_000 + (nowSec % 100_000_000));
   const slotId = 4;
   const slotLabelHash = hashSlotLabel(slotLabelForId(slotId));
@@ -229,6 +235,8 @@ export async function buildSimulateCheatProof(params: {
 
   return {
     demoOnly: true,
+    liveSlashArmed: params.liveSlashArmed,
+    signerAddress: signedA.signer,
     crime: "EQUIVOCATION_DOUBLE_SIGN_SLOT_4",
     hederaChainId: 296,
     vaultAddress: params.vaultAddress,
@@ -236,6 +244,8 @@ export async function buildSimulateCheatProof(params: {
     calldata,
     ticketA: signedA,
     ticketB: signedB,
-    note: "Submit `calldata` to `vaultAddress` on Hedera Testnet (chainId 296) to prove equivocation, permanently burn 40% of the slashed bond, and claim the 10% challenger bounty.",
+    note: params.liveSlashArmed
+      ? "ARMED LIVE TESTNET PROOF: Submitting `calldata` to `vaultAddress` on Hedera Testnet (296) will slash 50% of activeBond (40% permanently burned, 10% challenger bounty)."
+      : "SAFE SHOWCASE MODE: Signed with non-production showcase signer so anonymous traffic cannot drain the live 5 HBAR testnet bond. Enable ALLOW_LIVE_BOND_SLASH_DEMO=true (and X-Demo-Token) during live judge demo to arm PASS_SIGNER.",
   };
 }

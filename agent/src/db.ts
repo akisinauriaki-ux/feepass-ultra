@@ -338,7 +338,7 @@ export class AgentDatabase {
   public getExpiredUnprunedOrders(nowSec: number): PassOrderRow[] {
     return this.db
       .prepare(
-        "SELECT * FROM pass_orders WHERE state = 'ISSUED' AND sepolia_expiry <= ? ORDER BY sepolia_expiry ASC",
+        "SELECT * FROM pass_orders WHERE state IN ('ISSUED', 'ENS_MINTED') AND sepolia_expiry <= ? ORDER BY sepolia_expiry ASC",
       )
       .all(nowSec) as unknown as PassOrderRow[];
   }

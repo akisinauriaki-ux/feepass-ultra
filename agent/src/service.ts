@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { getAddress, isAddress, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
@@ -12,6 +13,7 @@ import {
 import { CircuitBreaker, type CircuitSnapshot } from "./circuitBreaker.js";
 import { AgentDatabase, type PassOrderRow } from "./db.js";
 import {
+  SAFE_SHOWCASE_SIGNER_KEY,
   buildSimulateCheatProof,
   computeFeePassDomainSeparator,
   hashSlotLabel,
@@ -28,6 +30,7 @@ import {
   formatTinybarsToHbar,
   hashscanTopicUrl,
   hashscanTxUrl,
+  logJson,
   sepoliaEtherscanTxUrl,
   withRetry,
 } from "./utils.js";
@@ -57,6 +60,7 @@ export interface QuoteResponse {
   network: string;
   asset: string;
   circuitState: string;
+  priceStale: boolean;
 }
 
 export interface PassIssuedResponse {
@@ -117,6 +121,7 @@ export interface LedgerResponse {
   regime: MarketRegime;
   publicFeeBps: number;
   vipFeeBps: number;
+  priceStale: boolean;
   treasuryZone: "GREEN" | "YELLOW" | "RED";
   hourlySpend: {
     hourlyInTinybar: number;
@@ -148,6 +153,29 @@ export interface AgentDependencies {
   nowSec?: () => number;
 }
 
+interface QuotedInvoiceLock {
+  holder: Address;
+  windowId: number;
+  slotId: number;
+  priceHbarTiny: number;
+  priceUsd: number;
+  ttlSec: number;
+  regime: MarketRegime;
+  expiresAtSec: number;
+}
+
+const QUOTE_LOCK_TTL_SEC = 90;
+const QUOTE_LOCK_MAX_ENTRIES = 500;
+const MIN_MINT_REMAINING_TTL_SEC = 15;
+
+function constantTimeTokenMatch(expected: string, provided: string | undefined): boolean {
+  if (!provided) return false;
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(provided, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
 export class FeePassAgentService {
   private readonly config: AgentConfig;
   private readonly db: AgentDatabase;
@@ -162,6 +190,11 @@ export class FeePassAgentService {
   private draining = false;
   private hcsTopicId: string | null = null;
   private readonly inFlightTransitions = new Set<Promise<unknown>>();
+  // Single-flight deduplication locks prevent duplicate concurrent mints or recovery races
+  private readonly inFlightPutByNonce = new Map<string, Promise<HttpResult>>();
+  private readonly inFlightOutboxByTx = new Map<string, Promise<HttpResult>>();
+  // Bounded 90s quote price-lock cache protects buyers from minor Mirror Node FX drift during signing
+  private readonly quoteLocks = new Map<string, QuotedInvoiceLock>();
   private volTimer: ReturnType<typeof setInterval> | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -170,7 +203,9 @@ export class FeePassAgentService {
     this.db = deps.db;
     this.sepolia = deps.sepolia;
     this.hedera = deps.hedera;
-    this.circuitBreaker = deps.circuitBreaker ?? new CircuitBreaker({ failureThreshold: 3, cooldownMs: 15_000 });
+    this.circuitBreaker =
+      deps.circuitBreaker ??
+      new CircuitBreaker({ failureThreshold: 3, cooldownMs: 15_000, halfOpenProbeTimeoutMs: 30_000 });
     const savedLastSwitch = Number(this.db.getMeta("last_fee_switch_sec") ?? "0");
     this.volatility = deps.volatility ?? new VolatilityEngine(Number.isFinite(savedLastSwitch) ? savedLastSwitch : 0);
     this.nowSec = deps.nowSec ?? (() => Math.floor(Date.now() / 1000));
@@ -192,8 +227,31 @@ export class FeePassAgentService {
     return this.hcsTopicId ?? this.db.getMeta("hcs_topic_id") ?? this.config.HEDERA_HCS_TOPIC_ID ?? null;
   }
 
+  private setQuoteLock(clientNonce: string, lock: QuotedInvoiceLock): void {
+    const now = this.nowSec();
+    if (this.quoteLocks.size >= QUOTE_LOCK_MAX_ENTRIES) {
+      for (const [key, val] of this.quoteLocks) {
+        if (val.expiresAtSec <= now || this.quoteLocks.size >= QUOTE_LOCK_MAX_ENTRIES) {
+          this.quoteLocks.delete(key);
+        }
+        if (this.quoteLocks.size < QUOTE_LOCK_MAX_ENTRIES) break;
+      }
+    }
+    this.quoteLocks.set(clientNonce, lock);
+  }
+
+  private getValidQuoteLock(clientNonce: string, holder: Address, now: number): QuotedInvoiceLock | null {
+    const lock = this.quoteLocks.get(clientNonce);
+    if (!lock) return null;
+    if (lock.expiresAtSec <= now) {
+      this.quoteLocks.delete(clientNonce);
+      return null;
+    }
+    if (lock.holder !== holder) return null;
+    return lock;
+  }
+
   public async bootstrap(): Promise<void> {
-    // 1. Ensure HCS audit topic exists (respects hourly FinOps spend guard)
     const now = this.nowSec();
     if (this.db.canSpendHbar(2_000_000, this.config.BASE_RESERVE_CAP_TINYBAR, now)) {
       const topicId = await this.hedera.ensureHcsTopic(this.db);
@@ -202,27 +260,31 @@ export class FeePassAgentService {
       }
     }
 
-    // 2. Pre-seed volatility ring buffer from recent Sepolia blocks (cold-start safe)
     const historical = await this.sepolia.preseedHistoricalPrices(20);
     for (const sample of historical) {
       this.volatility.pushSample(sample);
     }
 
-    // 3. Pull one live pool snapshot
-    await this.pollVolatilityAndSwitchFee().catch(() => undefined);
+    await this.pollVolatilityAndSwitchFee().catch((err) => {
+      logJson("warn", "bootstrap_vol_poll_failed", { error: errorMessage(err) });
+    });
 
-    // 4. Crash-recovery: finish any incomplete PAID / ENS_MINTED outbox orders from before restart
-    await this.recoverPendingOutbox().catch(() => undefined);
+    await this.recoverPendingOutbox().catch((err) => {
+      logJson("warn", "bootstrap_outbox_recovery_failed", { error: errorMessage(err) });
+    });
 
-    // 5. Start periodic background loops if enabled
     if (this.config.ENABLE_BACKGROUND_LOOPS) {
       this.volTimer = setInterval(() => {
-        void this.pollVolatilityAndSwitchFee().catch(() => undefined);
+        void this.pollVolatilityAndSwitchFee().catch((err) => {
+          logJson("warn", "vol_poll_failed", { error: errorMessage(err) });
+        });
       }, this.config.VOL_POLL_INTERVAL_MS);
       this.volTimer.unref();
 
       this.pruneTimer = setInterval(() => {
-        void this.runMaintenanceTick().catch(() => undefined);
+        void this.runMaintenanceTick().catch((err) => {
+          logJson("warn", "maintenance_tick_failed", { error: errorMessage(err) });
+        });
       }, this.config.PRUNE_POLL_INTERVAL_MS);
       this.pruneTimer.unref();
     }
@@ -234,7 +296,9 @@ export class FeePassAgentService {
     return promise;
   }
 
-  public async getQuote(): Promise<HttpResult<QuoteResponse | { error: string; retryAfterSec: number; circuit: CircuitSnapshot }>> {
+  public async getQuote(): Promise<
+    HttpResult<QuoteResponse | { error: string; retryAfterSec: number; circuit: CircuitSnapshot }>
+  > {
     if (this.draining || this.circuitBreaker.shouldRejectRequest()) {
       const circuit = this.circuitBreaker.snapshot();
       const retryAfter = Math.max(15, circuit.retryAfterSec || 15);
@@ -270,6 +334,7 @@ export class FeePassAgentService {
 
     const hbarUsdRate = await this.hedera.fetchHbarUsdRate();
     const quote = this.volatility.quoteSlot(nextSlotId, hbarUsdRate);
+    const volSnap = this.volatility.snapshot(now);
 
     return {
       status: 200,
@@ -291,6 +356,7 @@ export class FeePassAgentService {
         network: this.hedera.network,
         asset: this.hedera.asset,
         circuitState: this.circuitBreaker.getState(),
+        priceStale: volSnap.stale,
       },
     };
   }
@@ -309,14 +375,48 @@ export class FeePassAgentService {
       };
     }
 
-    // 1. Idempotent lookup by clientNonce BEFORE any external calls or payment challenges
+    // Single-flight deduplication: concurrent duplicate PUTs for the same clientNonce coalesce safely
+    const active = this.inFlightPutByNonce.get(clientNonce);
+    if (active) {
+      return active;
+    }
+
+    const work = this.executePutPass({ ...params, clientNonce });
+    this.inFlightPutByNonce.set(clientNonce, work);
+    try {
+      return await work;
+    } finally {
+      this.inFlightPutByNonce.delete(clientNonce);
+    }
+  }
+
+  private async executePutPass(params: {
+    clientNonce: string;
+    holderRaw?: string;
+    paymentSignatureHeader?: string;
+    resourceUrl: string;
+  }): Promise<HttpResult> {
+    const { clientNonce } = params;
+    const providedHolder = params.holderRaw && isAddress(params.holderRaw) ? getAddress(params.holderRaw) : null;
+
+    // 1. Idempotent lookup by clientNonce BEFORE external calls or payment challenges
     const existingByNonce = this.db.getOrderByClientNonce(clientNonce);
     if (existingByNonce) {
+      // Strict idempotency payload binding: same clientNonce with different holder -> 422 Conflict
+      if (providedHolder && providedHolder !== getAddress(existingByNonce.holder)) {
+        return {
+          status: 422,
+          body: {
+            error: "IDEMPOTENCY_CONFLICT: clientNonce is already bound to a different holder address",
+            clientNonce,
+          },
+        };
+      }
       if (existingByNonce.state === "ISSUED" || existingByNonce.state === "PRUNED") {
         return this.formatIssuedResponse(existingByNonce, true);
       }
       if (existingByNonce.state === "PAID" || existingByNonce.state === "ENS_MINTED") {
-        return this.trackTransition(this.completeOrderOutbox(existingByNonce, true));
+        return this.completeOrderOutboxLocked(existingByNonce, true);
       }
       return {
         status: 503,
@@ -335,11 +435,20 @@ export class FeePassAgentService {
       if (candidateTxId) {
         const existingByTx = this.db.getOrderByHederaTx(candidateTxId);
         if (existingByTx) {
+          if (providedHolder && providedHolder !== getAddress(existingByTx.holder)) {
+            return {
+              status: 422,
+              body: {
+                error: "IDEMPOTENCY_CONFLICT: hedera_tx_hash is already bound to a different holder address",
+                hederaTxId: candidateTxId,
+              },
+            };
+          }
           if (existingByTx.state === "ISSUED" || existingByTx.state === "PRUNED") {
             return this.formatIssuedResponse(existingByTx, true);
           }
           if (existingByTx.state === "PAID" || existingByTx.state === "ENS_MINTED") {
-            return this.trackTransition(this.completeOrderOutbox(existingByTx, true));
+            return this.completeOrderOutboxLocked(existingByTx, true);
           }
         }
       }
@@ -363,7 +472,7 @@ export class FeePassAgentService {
     }
 
     // 4. Validate holder EVM address
-    if (!params.holderRaw || !isAddress(params.holderRaw)) {
+    if (!providedHolder) {
       return {
         status: 400,
         body: {
@@ -371,8 +480,7 @@ export class FeePassAgentService {
         },
       };
     }
-    const holder = getAddress(params.holderRaw);
-
+    const holder = providedHolder;
     const now = this.nowSec();
     const windowId = this.getCurrentWindowId(now);
 
@@ -402,15 +510,35 @@ export class FeePassAgentService {
     }
 
     const hbarUsdRate = await this.hedera.fetchHbarUsdRate();
-    const quote = this.volatility.quoteSlot(nextSlotId, hbarUsdRate);
+    const liveQuote = this.volatility.quoteSlot(nextSlotId, hbarUsdRate);
+    const lockedQuote = this.getValidQuoteLock(clientNonce, holder, now);
+
+    // Honor client's 90s locked 402 invoice if slot/window still aligns; allow 1% Mirror FX jitter
+    const effectivePriceTiny =
+      lockedQuote && lockedQuote.windowId === windowId && lockedQuote.slotId === nextSlotId
+        ? Math.min(liveQuote.priceHbarTiny, lockedQuote.priceHbarTiny)
+        : liveQuote.priceHbarTiny;
+    const minAcceptableTiny = Math.max(1, Math.floor((effectivePriceTiny * 99) / 100));
+
     const challenge = this.hedera.buildPaymentRequired({
-      amountTinybar: quote.priceHbarTiny,
+      amountTinybar: effectivePriceTiny,
       resourceUrl: params.resourceUrl,
-      description: `FeePass Ultra VIP Slot ${slotLabelForId(nextSlotId)}.feepass.eth (Window ${windowId}, ${quote.regime})`,
+      description: `FeePass Ultra VIP Slot ${slotLabelForId(nextSlotId)}.feepass.eth (Window ${windowId}, ${liveQuote.regime})`,
     });
 
-    // 6. Without PAYMENT-SIGNATURE header -> return exact HTTP 402 Payment Required!
+    // 6. Without PAYMENT-SIGNATURE header -> lock quote for 90s and return HTTP 402 Payment Required!
     if (!params.paymentSignatureHeader) {
+      this.setQuoteLock(clientNonce, {
+        holder,
+        windowId,
+        slotId: nextSlotId,
+        priceHbarTiny: effectivePriceTiny,
+        priceUsd: liveQuote.priceUsd,
+        ttlSec: liveQuote.ttlSec,
+        regime: liveQuote.regime,
+        expiresAtSec: now + QUOTE_LOCK_TTL_SEC,
+      });
+
       return {
         status: 402,
         headers: {
@@ -424,29 +552,54 @@ export class FeePassAgentService {
           network: this.hedera.network,
           asset: "HBAR",
           assetId: this.hedera.asset,
-          amountTinybar: quote.priceHbarTiny,
-          priceUsd: quote.priceUsd,
+          amountTinybar: effectivePriceTiny,
+          priceUsd: liveQuote.priceUsd,
           payTo: this.hedera.payToAccountId,
           feePayer: this.hedera.payToAccountId,
           windowId,
           slotId: nextSlotId,
           slotLabel: slotLabelForId(nextSlotId),
-          regime: quote.regime,
-          ttlSec: quote.ttlSec,
+          regime: liveQuote.regime,
+          ttlSec: liveQuote.ttlSec,
           paymentRequired: challenge.paymentRequired,
         },
       };
     }
 
-    // 7. Verify & settle Hedera x402 payment
-    this.circuitBreaker.beginProbeIfHalfOpen();
-    const settlement = await this.hedera.verifyAndSettlePayment({
-      paymentHeader: params.paymentSignatureHeader,
-      expectedRequirements: challenge.requirements,
-      minAmountTinybar: quote.priceHbarTiny,
-    });
+    // 7. Verify & settle Hedera x402 payment (with safe HALF_OPEN probe lease cleanup!)
+    const holdsProbeLease = this.circuitBreaker.beginProbeIfHalfOpen();
+    let settlement;
+    try {
+      settlement = await this.hedera.verifyAndSettlePayment({
+        paymentHeader: params.paymentSignatureHeader,
+        expectedRequirements: challenge.requirements,
+        minAmountTinybar: minAcceptableTiny,
+      });
+    } catch (err) {
+      this.circuitBreaker.recordFailure(`x402_unhandled: ${errorMessage(err)}`);
+      return {
+        status: 503,
+        headers: { "Retry-After": "15" },
+        body: { error: "Hedera settlement temporarily unavailable", detail: errorMessage(err) },
+      };
+    }
 
     if (!settlement.ok || !settlement.transactionId) {
+      if (settlement.infraError) {
+        this.circuitBreaker.recordFailure(settlement.reason ?? "hedera_infra_error");
+        return {
+          status: 503,
+          headers: { "Retry-After": "15" },
+          body: {
+            error: "Hedera facilitator/mirror node temporarily unavailable",
+            reason: settlement.reason ?? "infra_unavailable",
+          },
+        };
+      }
+      // Client payment rejected (4xx): release HALF_OPEN lease without falsely tripping OPEN!
+      if (holdsProbeLease) {
+        this.circuitBreaker.cancelProbeIfHalfOpen();
+      }
       return {
         status: 402,
         headers: {
@@ -461,8 +614,10 @@ export class FeePassAgentService {
       };
     }
 
+    this.quoteLocks.delete(clientNonce);
+
     // 8. Commit PAID row atomically in SQLite WAL (enforces UNIQUE constraints)
-    const sepoliaExpiry = now + quote.ttlSec;
+    const sepoliaExpiry = now + liveQuote.ttlSec;
     let committed: { order: PassOrderRow; created: boolean };
     try {
       committed = this.db.commitPaidOrder({
@@ -471,12 +626,23 @@ export class FeePassAgentService {
         windowId,
         preferredSlotId: nextSlotId,
         holder,
-        priceHbarTiny: quote.priceHbarTiny,
+        priceHbarTiny: effectivePriceTiny,
         sepoliaExpiry,
         createdMonoNs: process.hrtime.bigint().toString(),
         tsUnix: now,
       });
+      logJson("info", "pass_paid_committed", {
+        clientNonce,
+        hederaTxId: settlement.transactionId,
+        windowId,
+        slotId: committed.order.slot_id,
+        holder,
+        priceHbarTiny: effectivePriceTiny,
+      });
     } catch (err) {
+      if (holdsProbeLease) {
+        this.circuitBreaker.cancelProbeIfHalfOpen();
+      }
       return {
         status: 409,
         body: {
@@ -488,10 +654,27 @@ export class FeePassAgentService {
     }
 
     // 9. Advance outbox deterministically: PAID -> ENS_MINTED -> ISSUED (+ HCS receipt)
-    const result = await this.trackTransition(
-      this.completeOrderOutbox(committed.order, !committed.created, settlement.paymentResponseHeader),
+    return this.completeOrderOutboxLocked(
+      committed.order,
+      !committed.created,
+      settlement.paymentResponseHeader,
     );
-    return result;
+  }
+
+  private completeOrderOutboxLocked(
+    order: PassOrderRow,
+    isReplay: boolean,
+    paymentResponseHeader?: string,
+  ): Promise<HttpResult> {
+    const existingOp = this.inFlightOutboxByTx.get(order.hedera_tx_hash);
+    if (existingOp) {
+      return existingOp;
+    }
+
+    const op = this.trackTransition(this.completeOrderOutbox(order, isReplay, paymentResponseHeader));
+    this.inFlightOutboxByTx.set(order.hedera_tx_hash, op);
+    op.finally(() => this.inFlightOutboxByTx.delete(order.hedera_tx_hash));
+    return op;
   }
 
   private async completeOrderOutbox(
@@ -499,10 +682,27 @@ export class FeePassAgentService {
     isReplay: boolean,
     paymentResponseHeader?: string,
   ): Promise<HttpResult> {
-    let order = initialOrder;
+    let order = this.db.getOrderByHederaTx(initialOrder.hedera_tx_hash) ?? initialOrder;
 
-    // Step A: PAID -> ENS_MINTED (single-writer Sepolia nonce queue + bounded retry)
+    // Step A: PAID -> ENS_MINTED (guard against expired rows before burning Sepolia gas!)
     if (order.state === "PAID") {
+      if (this.nowSec() >= order.sepolia_expiry - MIN_MINT_REMAINING_TTL_SEC) {
+        order = this.db.markFailedRefundable(order.hedera_tx_hash);
+        logJson("warn", "pass_expired_before_mint", {
+          hederaTxId: order.hedera_tx_hash,
+          sepoliaExpiry: order.sepolia_expiry,
+        });
+        return {
+          status: 503,
+          headers: { "Retry-After": "15" },
+          body: {
+            error: "Order expired before Sepolia ENSv2 mint completed; marked FAILED_REFUNDABLE",
+            hederaTxId: order.hedera_tx_hash,
+            state: order.state,
+          },
+        };
+      }
+
       try {
         const ensTx = await withRetry(
           () =>
@@ -515,24 +715,35 @@ export class FeePassAgentService {
             label: `ENS mintSlot(${order.slot_label})`,
             shouldRetry: (err) => {
               const msg = errorMessage(err);
-              // Do not retry deterministic contract validation reverts
               return !msg.includes("InvalidExpiry") && !msg.includes("UnauthorizedOperator");
             },
           },
         );
         order = this.db.markEnsMinted(order.hedera_tx_hash, ensTx);
         this.circuitBreaker.recordSuccess();
+        logJson("info", "pass_ens_minted", {
+          hederaTxId: order.hedera_tx_hash,
+          slotLabel: order.slot_label,
+          ensTx,
+        });
       } catch (err) {
         const msg = errorMessage(err);
         this.circuitBreaker.recordFailure(msg);
-        if (this.nowSec() >= order.sepolia_expiry) {
-          this.db.markFailedRefundable(order.hedera_tx_hash);
+        if (this.nowSec() >= order.sepolia_expiry - MIN_MINT_REMAINING_TTL_SEC) {
+          order = this.db.markFailedRefundable(order.hedera_tx_hash);
         }
+        logJson("error", "pass_ens_mint_failed", {
+          hederaTxId: order.hedera_tx_hash,
+          slotLabel: order.slot_label,
+          state: order.state,
+          error: msg,
+        });
         return {
           status: 503,
           headers: { "Retry-After": "15" },
           body: {
-            error: "Payment settled on Hedera, but Sepolia ENSv2 mint failed; order persisted in WAL for automatic recovery",
+            error:
+              "Payment settled on Hedera, but Sepolia ENSv2 mint failed; order persisted in WAL for automatic recovery",
             detail: msg,
             clientNonce: order.client_nonce,
             hederaTxId: order.hedera_tx_hash,
@@ -545,10 +756,7 @@ export class FeePassAgentService {
 
     // Step B: ENS_MINTED -> ISSUED (sign deterministic EIP-712 PassTicket + HCS receipt)
     if (order.state === "ENS_MINTED") {
-      const issuedAt = Math.max(
-        1,
-        Math.min(this.nowSec(), order.sepolia_expiry - 1),
-      );
+      const issuedAt = Math.max(1, Math.min(this.nowSec(), order.sepolia_expiry - 1));
       const rawTicket: PassTicket = {
         poolId: this.config.SEPOLIA_POOL_ID,
         windowId: BigInt(order.window_id),
@@ -591,6 +799,12 @@ export class FeePassAgentService {
       }
 
       order = this.db.markIssued(order.hedera_tx_hash, JSON.stringify(signed), hcsSeqNum);
+      logJson("info", "pass_issued", {
+        hederaTxId: order.hedera_tx_hash,
+        slotLabel: order.slot_label,
+        digest: signed.digest,
+        hcsSeqNum,
+      });
     }
 
     return this.formatIssuedResponse(order, isReplay, paymentResponseHeader);
@@ -649,7 +863,7 @@ export class FeePassAgentService {
     let recovered = 0;
     for (const row of pending) {
       if (this.draining) break;
-      const res = await this.trackTransition(this.completeOrderOutbox(row, true));
+      const res = await this.completeOrderOutboxLocked(row, true);
       if (res.status === 200) recovered += 1;
     }
     return recovered;
@@ -668,6 +882,7 @@ export class FeePassAgentService {
         this.db.markPruned(row.hedera_tx_hash, txHash);
         this.circuitBreaker.recordSuccess();
         pruned.push({ slotLabel: row.slot_label, ensPruneTx: txHash });
+        logJson("info", "pass_ens_pruned", { slotLabel: row.slot_label, ensPruneTx: txHash });
 
         const topicId = this.getHcsTopicId();
         if (topicId && this.db.canSpendHbar(100_000, this.config.BASE_RESERVE_CAP_TINYBAR, now)) {
@@ -711,6 +926,11 @@ export class FeePassAgentService {
         this.volatility.recordOnChainFeeSwitch(now);
         this.db.setMeta("last_fee_switch_sec", String(now));
         this.circuitBreaker.recordSuccess();
+        logJson("info", "regime_fee_switched", {
+          regime: snapshot.regime,
+          publicFeeBps: snapshot.publicFeeBps,
+          sepoliaTx: txHash,
+        });
 
         const topicId = this.getHcsTopicId();
         if (topicId && this.db.canSpendHbar(100_000, this.config.BASE_RESERVE_CAP_TINYBAR, now)) {
@@ -761,7 +981,7 @@ export class FeePassAgentService {
     const pnl = this.db.getPnlTotals();
     const hourlySpend = this.db.getHourlySpendWindow(this.config.BASE_RESERVE_CAP_TINYBAR, now);
     const vault: HonestyVaultSnapshot = await this.hedera.readHonestyVaultState();
-    const vol = this.volatility.snapshot();
+    const vol = this.volatility.snapshot(now);
     const topicId = this.getHcsTopicId();
 
     let treasuryZone: "GREEN" | "YELLOW" | "RED" = "GREEN";
@@ -791,6 +1011,7 @@ export class FeePassAgentService {
         regime: vol.regime,
         publicFeeBps: vol.publicFeeBps,
         vipFeeBps: VIP_FEE_BPS,
+        priceStale: vol.stale,
         treasuryZone,
         hourlySpend,
         hcsTopicId: topicId,
@@ -812,11 +1033,29 @@ export class FeePassAgentService {
   public async simulateCheat(params?: {
     holderA?: string;
     holderB?: string;
-  }): Promise<HttpResult<SimulateCheatProofResult>> {
+    demoToken?: string;
+  }): Promise<HttpResult<SimulateCheatProofResult | { error: string }>> {
+    // Trust-boundary check: if DEMO_CHEAT_TOKEN is configured and ALLOW_LIVE_BOND_SLASH_DEMO is armed,
+    // require constant-time token verification before issuing live PASS_SIGNER equivocation proofs.
+    const liveArmed = this.config.ALLOW_LIVE_BOND_SLASH_DEMO;
+    if (liveArmed && this.config.DEMO_CHEAT_TOKEN) {
+      if (!constantTimeTokenMatch(this.config.DEMO_CHEAT_TOKEN, params?.demoToken)) {
+        return {
+          status: 401,
+          body: { error: "Unauthorized: valid X-Demo-Token required when live bond slash demo is armed" },
+        };
+      }
+    }
+
     const holderA = params?.holderA && isAddress(params.holderA) ? getAddress(params.holderA) : undefined;
     const holderB = params?.holderB && isAddress(params.holderB) ? getAddress(params.holderB) : undefined;
+    const signingKey = liveArmed
+      ? this.config.PASS_SIGNER_KEY
+      : (this.config.DEMO_CHEAT_SIGNER_KEY ?? SAFE_SHOWCASE_SIGNER_KEY);
+
     const proof = await buildSimulateCheatProof({
-      signerKey: this.config.DEMO_CHEAT_SIGNER_KEY ?? this.config.PASS_SIGNER_KEY,
+      signerKey: signingKey,
+      liveSlashArmed: liveArmed,
       hookAddress: this.config.SEPOLIA_FEEPASS_HOOK,
       vaultAddress: this.config.HEDERA_HONESTY_VAULT,
       poolId: this.config.SEPOLIA_POOL_ID,

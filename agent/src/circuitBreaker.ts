@@ -3,6 +3,7 @@ export type CircuitState = "CLOSED" | "OPEN" | "HALF_OPEN";
 export interface CircuitBreakerOptions {
   failureThreshold?: number;
   cooldownMs?: number;
+  halfOpenProbeTimeoutMs?: number;
   nowMs?: () => number;
 }
 
@@ -15,32 +16,44 @@ export interface CircuitSnapshot {
 }
 
 /**
- * Deterministic 3-state Circuit Breaker (CLOSED -> OPEN -> HALF_OPEN).
+ * Deterministic 3-state Circuit Breaker (CLOSED -> OPEN -> HALF_OPEN) [kuhn_reactive_design_patterns:decisions:13].
  * Evaluated BEFORE issuing HTTP 402 so clients are never charged when Sepolia/ENSv2 is degraded.
+ * Includes bounded HALF_OPEN probe timeout + explicit cancelProbeIfHalfOpen() so an early
+ * non-infra abort (e.g. client HTTP 402 validation failure) can never deadlock HALF_OPEN.
  */
 export class CircuitBreaker {
   private readonly failureThreshold: number;
   private readonly cooldownMs: number;
+  private readonly halfOpenProbeTimeoutMs: number;
   private readonly nowMs: () => number;
 
   private state: CircuitState = "CLOSED";
   private consecutiveFailures = 0;
   private openedAtMs: number | null = null;
   private lastError: string | null = null;
-  private halfOpenProbeInFlight = false;
+  private halfOpenProbeStartedAtMs: number | null = null;
 
   constructor(options: CircuitBreakerOptions = {}) {
     this.failureThreshold = options.failureThreshold ?? 3;
     this.cooldownMs = options.cooldownMs ?? 15_000;
+    this.halfOpenProbeTimeoutMs = options.halfOpenProbeTimeoutMs ?? 30_000;
     this.nowMs = options.nowMs ?? (() => Date.now());
   }
 
   public getState(): CircuitState {
+    const now = this.nowMs();
     if (this.state === "OPEN" && this.openedAtMs !== null) {
-      if (this.nowMs() - this.openedAtMs >= this.cooldownMs) {
+      if (now - this.openedAtMs >= this.cooldownMs) {
         this.state = "HALF_OPEN";
-        this.halfOpenProbeInFlight = false;
+        this.halfOpenProbeStartedAtMs = null;
       }
+    } else if (
+      this.state === "HALF_OPEN" &&
+      this.halfOpenProbeStartedAtMs !== null &&
+      now - this.halfOpenProbeStartedAtMs >= this.halfOpenProbeTimeoutMs
+    ) {
+      // Auto-release stale probe to prevent permanent HALF_OPEN deadlock
+      this.halfOpenProbeStartedAtMs = null;
     }
     return this.state;
   }
@@ -53,15 +66,29 @@ export class CircuitBreaker {
     if (current === "OPEN") {
       return true;
     }
-    if (current === "HALF_OPEN" && this.halfOpenProbeInFlight) {
+    if (current === "HALF_OPEN" && this.halfOpenProbeStartedAtMs !== null) {
       return true;
     }
     return false;
   }
 
-  public beginProbeIfHalfOpen(): void {
-    if (this.getState() === "HALF_OPEN") {
-      this.halfOpenProbeInFlight = true;
+  /**
+   * Claims the single HALF_OPEN probe slot. Returns true if this caller holds the probe lease.
+   */
+  public beginProbeIfHalfOpen(): boolean {
+    if (this.getState() === "HALF_OPEN" && this.halfOpenProbeStartedAtMs === null) {
+      this.halfOpenProbeStartedAtMs = this.nowMs();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Releases the HALF_OPEN probe lease without tripping OPEN (for client 4xx errors unrelated to infra health).
+   */
+  public cancelProbeIfHalfOpen(): void {
+    if (this.state === "HALF_OPEN") {
+      this.halfOpenProbeStartedAtMs = null;
     }
   }
 
@@ -69,14 +96,14 @@ export class CircuitBreaker {
     this.consecutiveFailures = 0;
     this.openedAtMs = null;
     this.lastError = null;
-    this.halfOpenProbeInFlight = false;
+    this.halfOpenProbeStartedAtMs = null;
     this.state = "CLOSED";
   }
 
   public recordFailure(reason: string): void {
     this.consecutiveFailures += 1;
     this.lastError = reason;
-    this.halfOpenProbeInFlight = false;
+    this.halfOpenProbeStartedAtMs = null;
     if (this.state === "HALF_OPEN" || this.consecutiveFailures >= this.failureThreshold) {
       this.state = "OPEN";
       this.openedAtMs = this.nowMs();
@@ -88,7 +115,7 @@ export class CircuitBreaker {
     this.openedAtMs = this.nowMs();
     this.lastError = reason;
     this.consecutiveFailures = Math.max(this.consecutiveFailures, this.failureThreshold);
-    this.halfOpenProbeInFlight = false;
+    this.halfOpenProbeStartedAtMs = null;
   }
 
   public snapshot(): CircuitSnapshot {

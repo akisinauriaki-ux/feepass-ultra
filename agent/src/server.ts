@@ -1,24 +1,77 @@
+import { randomUUID } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { FeePassAgentService, HttpResult } from "./service.js";
-import { errorMessage } from "./utils.js";
+import { errorMessage, logJson } from "./utils.js";
 
 const MAX_BODY_BYTES = 64 * 1024; // 64 KiB strict cap
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAP_MAX_KEYS = 2_000;
+const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
-function setCorsHeaders(res: ServerResponse): void {
+class SlidingWindowRateLimiter {
+  private readonly hits = new Map<string, number[]>();
+
+  public check(key: string, maxRequests: number, nowMs = Date.now()): { allowed: boolean; retryAfterSec: number } {
+    const cutoff = nowMs - RATE_WINDOW_MS;
+    if (this.hits.size >= RATE_MAP_MAX_KEYS && !this.hits.has(key)) {
+      // Evict stale buckets first to keep memory strictly bounded
+      for (const [k, timestamps] of this.hits) {
+        const fresh = timestamps.filter((t) => t > cutoff);
+        if (fresh.length === 0) {
+          this.hits.delete(k);
+        } else {
+          this.hits.set(k, fresh);
+        }
+        if (this.hits.size < RATE_MAP_MAX_KEYS) break;
+      }
+      if (this.hits.size >= RATE_MAP_MAX_KEYS) {
+        const oldestKey = this.hits.keys().next().value;
+        if (oldestKey !== undefined) this.hits.delete(oldestKey);
+      }
+    }
+
+    const recent = (this.hits.get(key) ?? []).filter((t) => t > cutoff);
+    if (recent.length >= maxRequests) {
+      const oldestInWindow = recent[0] ?? nowMs;
+      const retryAfterSec = Math.max(1, Math.ceil((oldestInWindow + RATE_WINDOW_MS - nowMs) / 1000));
+      this.hits.set(key, recent);
+      return { allowed: false, retryAfterSec };
+    }
+    recent.push(nowMs);
+    this.hits.set(key, recent);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+}
+
+function getClientIp(req: IncomingMessage): string {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.trim()) {
+    return forwarded.split(",")[0]!.trim();
+  }
+  return req.socket.remoteAddress ?? "unknown";
+}
+
+function setSecurityAndCorsHeaders(res: ServerResponse, requestId: string): void {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Content-Type, PAYMENT-SIGNATURE, X-PAYMENT, X-Pass-Holder, Authorization",
+    "Content-Type, PAYMENT-SIGNATURE, X-PAYMENT, X-Pass-Holder, X-Demo-Token, X-Request-Id, Authorization",
   );
   res.setHeader(
     "Access-Control-Expose-Headers",
-    "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Retry-After",
+    "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Retry-After, X-Request-Id",
   );
+  // Defense-in-depth HTTP security headers
+  res.setHeader("X-Request-Id", requestId);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Content-Security-Policy", "default-src 'none'");
 }
 
-function sendJson(res: ServerResponse, result: HttpResult): void {
-  setCorsHeaders(res);
+function sendJson(res: ServerResponse, requestId: string, result: HttpResult): void {
+  setSecurityAndCorsHeaders(res, requestId);
   if (result.headers) {
     for (const [k, v] of Object.entries(result.headers)) {
       res.setHeader(k, v);
@@ -29,7 +82,11 @@ function sendJson(res: ServerResponse, result: HttpResult): void {
   res.end(payload);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+/**
+ * Parses bounded JSON object body while rejecting prototype-pollution keys
+ * (`__proto__`, `constructor`, `prototype`) [hoffman_web_application_security_2e:templates:8].
+ */
+async function readSafeJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -40,14 +97,32 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     }
     chunks.push(buf);
   }
-  if (total === 0) return {};
+  if (total === 0) return Object.create(null) as Record<string, unknown>;
   const text = Buffer.concat(chunks).toString("utf8").trim();
-  if (!text) return {};
-  const parsed = JSON.parse(text) as unknown;
+  if (!text) return Object.create(null) as Record<string, unknown>;
+
+  let foundForbiddenKey = false;
+  const parsed = JSON.parse(text, (key, value) => {
+    if (FORBIDDEN_JSON_KEYS.has(key)) {
+      foundForbiddenKey = true;
+      return undefined;
+    }
+    return value;
+  }) as unknown;
+
+  if (foundForbiddenKey) {
+    throw new Error("FORBIDDEN_OBJECT_KEY");
+  }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error("INVALID_JSON_OBJECT");
   }
-  return parsed as Record<string, unknown>;
+  const safe = Object.create(null) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!FORBIDDEN_JSON_KEYS.has(k)) {
+      safe[k] = v;
+    }
+  }
+  return safe;
 }
 
 function buildResourceUrl(req: IncomingMessage, publicBaseUrl?: string): string {
@@ -60,13 +135,28 @@ function buildResourceUrl(req: IncomingMessage, publicBaseUrl?: string): string 
   return `${proto}://${host}${pathWithQuery}`;
 }
 
+export interface AgentHttpServerOptions {
+  publicBaseUrl?: string;
+  rateLimitPassPerMin?: number;
+  rateLimitCheatPerMin?: number;
+}
+
 export function createAgentHttpServer(
   service: FeePassAgentService,
-  options: { publicBaseUrl?: string } = {},
+  options: AgentHttpServerOptions = {},
 ): http.Server {
-  return http.createServer(async (req, res) => {
+  const rateLimiter = new SlidingWindowRateLimiter();
+  const maxPassPerMin = options.rateLimitPassPerMin ?? 30;
+  const maxCheatPerMin = options.rateLimitCheatPerMin ?? 5;
+
+  const server = http.createServer(async (req, res) => {
+    const startMs = Date.now();
+    const rawReqId = typeof req.headers["x-request-id"] === "string" ? req.headers["x-request-id"].trim() : "";
+    const requestId =
+      rawReqId && rawReqId.length <= 64 && /^[a-zA-Z0-9._-]+$/.test(rawReqId) ? rawReqId : randomUUID();
+
     const method = (req.method ?? "GET").toUpperCase();
-    setCorsHeaders(res);
+    setSecurityAndCorsHeaders(res, requestId);
 
     if (method === "OPTIONS") {
       res.writeHead(204);
@@ -74,17 +164,24 @@ export function createAgentHttpServer(
       return;
     }
 
+    let finalStatus = 500;
+    let pathname = "/";
+    const respond = (result: HttpResult) => {
+      finalStatus = result.status;
+      sendJson(res, requestId, result);
+    };
+
     try {
       const parsedUrl = new URL(req.url ?? "/", "http://localhost");
-      const pathname = parsedUrl.pathname;
+      pathname = parsedUrl.pathname;
 
       if (method === "GET" && pathname === "/") {
         const ledger = await service.getLedger();
-        sendJson(res, {
+        respond({
           status: 200,
           body: {
             service: "FeePass Ultra Autonomous x402 Agent",
-            version: "1.0.0",
+            version: "1.1.0",
             protocol: "x402 v2 (hedera:testnet exact HBAR)",
             endpoints: [
               "GET /healthz",
@@ -104,59 +201,90 @@ export function createAgentHttpServer(
       }
 
       if (method === "GET" && pathname === "/healthz") {
-        sendJson(res, service.getHealthz());
+        respond(service.getHealthz());
         return;
       }
 
       if (method === "GET" && pathname === "/readyz") {
-        sendJson(res, await service.getReadyz());
+        respond(await service.getReadyz());
         return;
       }
 
       if (method === "GET" && pathname === "/v1/quote") {
-        sendJson(res, await service.getQuote());
+        respond(await service.getQuote());
         return;
       }
 
       if (method === "GET" && pathname === "/v1/ledger") {
-        sendJson(res, await service.getLedger());
+        respond(await service.getLedger());
         return;
       }
 
       if (method === "GET" && pathname === "/facilitator/supported") {
-        sendJson(res, { status: 200, body: service.getSupportedFacilitator() });
+        respond({ status: 200, body: service.getSupportedFacilitator() });
         return;
       }
 
       if (method === "POST" && pathname === "/v1/demo/simulate-cheat") {
-        let body: Record<string, unknown> = {};
+        const rl = rateLimiter.check(`cheat:${getClientIp(req)}`, maxCheatPerMin);
+        if (!rl.allowed) {
+          respond({
+            status: 429,
+            headers: { "Retry-After": String(rl.retryAfterSec) },
+            body: { error: "Rate limit exceeded on /v1/demo/simulate-cheat", retryAfterSec: rl.retryAfterSec },
+          });
+          return;
+        }
+
+        let body: Record<string, unknown>;
         try {
-          body = await readJsonBody(req);
-        } catch {
-          body = {};
+          body = await readSafeJsonBody(req);
+        } catch (err) {
+          respond({ status: 400, body: { error: errorMessage(err) } });
+          return;
         }
         const holderA = typeof body.holderA === "string" ? body.holderA : undefined;
         const holderB = typeof body.holderB === "string" ? body.holderB : undefined;
-        sendJson(res, await service.simulateCheat({ holderA, holderB }));
+        const demoToken =
+          typeof req.headers["x-demo-token"] === "string" ? req.headers["x-demo-token"].trim() : undefined;
+        respond(await service.simulateCheat({ holderA, holderB, demoToken }));
         return;
       }
 
       const passMatch = pathname.match(/^\/v1\/passes\/([^/]+)$/);
       if (passMatch) {
         if (method !== "PUT") {
-          sendJson(res, {
+          respond({
             status: 405,
             headers: { Allow: "PUT, OPTIONS" },
             body: { error: "Use idempotent PUT /v1/passes/:clientNonce" },
           });
           return;
         }
-        const clientNonce = decodeURIComponent(passMatch[1]!);
-        let body: Record<string, unknown> = {};
+
+        const rl = rateLimiter.check(`pass:${getClientIp(req)}`, maxPassPerMin);
+        if (!rl.allowed) {
+          respond({
+            status: 429,
+            headers: { "Retry-After": String(rl.retryAfterSec) },
+            body: { error: "Rate limit exceeded on /v1/passes", retryAfterSec: rl.retryAfterSec },
+          });
+          return;
+        }
+
+        let clientNonce: string;
         try {
-          body = await readJsonBody(req);
+          clientNonce = decodeURIComponent(passMatch[1]!);
+        } catch {
+          respond({ status: 400, body: { error: "Malformed URI encoding in clientNonce" } });
+          return;
+        }
+
+        let body: Record<string, unknown>;
+        try {
+          body = await readSafeJsonBody(req);
         } catch (err) {
-          sendJson(res, { status: 400, body: { error: errorMessage(err) } });
+          respond({ status: 400, body: { error: errorMessage(err) } });
           return;
         }
 
@@ -177,16 +305,37 @@ export function createAgentHttpServer(
           paymentSignatureHeader,
           resourceUrl: buildResourceUrl(req, options.publicBaseUrl),
         });
-        sendJson(res, result);
+        respond(result);
         return;
       }
 
-      sendJson(res, { status: 404, body: { error: `Route not found: ${method} ${pathname}` } });
+      respond({ status: 404, body: { error: `Route not found: ${method} ${pathname}` } });
     } catch (err) {
-      sendJson(res, {
-        status: 500,
-        body: { error: "Internal server error", detail: errorMessage(err) },
+      logJson("error", "http_unhandled_error", {
+        requestId,
+        method,
+        path: pathname,
+        error: errorMessage(err),
       });
+      // Never leak internal RPC URLs or stack traces externally
+      respond({ status: 500, body: { error: "Internal server error", requestId } });
+    } finally {
+      if (pathname !== "/healthz") {
+        logJson("info", "http_request", {
+          requestId,
+          method,
+          path: pathname,
+          status: finalStatus,
+          durationMs: Date.now() - startMs,
+        });
+      }
     }
   });
+
+  // Slowloris & connection-exhaustion protection
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 35_000;
+  server.keepAliveTimeout = 65_000;
+
+  return server;
 }

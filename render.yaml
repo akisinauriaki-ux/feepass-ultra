@@ -31,6 +31,10 @@ services:
         value: "0.0.11718267"
       - key: HEDERA_HCS_TOPIC_ID
         value: "0.0.11730387"
+      - key: ALLOW_LIVE_BOND_SLASH_DEMO
+        value: "false"
+      - key: DEMO_CHEAT_TOKEN
+        sync: false
       - key: PUBLIC_BASE_URL
         sync: false
       - key: SEPOLIA_RPC_URL

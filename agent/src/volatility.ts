@@ -23,6 +23,8 @@ export interface VolatilitySnapshot {
   cusumPos: number;
   cusumNeg: number;
   lastPrice: number | null;
+  lastSampleTimestampSec: number | null;
+  stale: boolean;
   calmStreak: number;
   lastFeeSwitchSec: number;
 }
@@ -46,10 +48,12 @@ const EWMA_LAMBDA = 0.9;
 const MAD_NORMAL_SCALE = 1.4826;
 const ENTER_SURGE_SIGMA = 0.015; // 1.5%
 const EXIT_CALM_SIGMA = 0.008; // 0.8%
-const CUSUM_THRESHOLD_H = 0.025; // 2.5% cumulative directional drift
+const CUSUM_THRESHOLD_H = 0.025; // 2.5% cumulative directional drift [lopez_de_prado_afml-p1-010 | p.51]
 const CUSUM_DRIFT_K = 0.002; // 20 bps allowance slack so flat markets decay S+/S- back to 0
+const CUSUM_MAX_ABS = 0.25; // hard clamp preventing unbounded drift accumulation
 const CALM_EXIT_STREAK_REQUIRED = 3;
 const FEE_SWITCH_COOLDOWN_SEC = 60;
+const STALE_PRICE_THRESHOLD_SEC = 300;
 const TINYBARS_PER_HBAR = 100_000_000;
 
 function percentileSorted(sorted: number[], p: number): number {
@@ -87,15 +91,19 @@ export function winsorizeReturns(returns: number[]): number[] {
 }
 
 /**
- * Computes exact USDC-per-ETH price from Uniswap v4 slot0 sqrtPriceX96.
+ * Computes exact USDC-per-ETH price from Uniswap v4 slot0 sqrtPriceX96 using BigInt fixed-point
+ * scaling first so uint160 precision is preserved across wide tick ranges without 53-bit truncation.
  * Pool: currency0 = ETH (18 dec), currency1 = USDC (6 dec).
  * price_usdc_per_eth = (sqrtPriceX96 / 2^96)^2 * 10^(18 - 6)
  */
 export function sqrtPriceX96ToEthUsd(sqrtPriceX96: bigint): number {
   if (sqrtPriceX96 <= 0n) return 0;
-  const q96 = 2 ** 96;
-  const ratio = Number(sqrtPriceX96) / q96;
-  const price = ratio * ratio * 1e12;
+  const SCALE = 1_000_000_000_000n; // 1e12 fixed-point scaling for 12+ digits of precision
+  const scaledRatio = (sqrtPriceX96 * SCALE) >> 96n;
+  if (scaledRatio <= 0n) return 0;
+  // (scaledRatio / 1e12)^2 * 1e12 = (scaledRatio * scaledRatio) / 1e12
+  const priceScaled1e6 = (scaledRatio * scaledRatio) / 1_000_000n;
+  const price = Number(priceScaled1e6) / 1_000_000;
   return Number.isFinite(price) && price > 0 ? price : 0;
 }
 
@@ -110,8 +118,9 @@ export function usdToTinybars(priceUsd: number, hbarUsdRate: number): number {
 }
 
 /**
- * Deterministic Fixed-Capacity Ring Buffer (N=64) + Winsorized MAD/EWMA +
- * Lopez de Prado Symmetric CUSUM + Asymmetric Hysteresis Deadband.
+ * Deterministic Fixed-Capacity Ring Buffer (N=64) [real_time_cpp_3rd_ed-p5-009] +
+ * Winsorized MAD/EWMA + Lopez de Prado Symmetric CUSUM [lopez_de_prado_afml-p1-010] +
+ * Asymmetric Hysteresis Deadband + Monotonic Timestamp & Staleness Guard.
  */
 export class VolatilityEngine {
   private readonly buffer: Array<PriceSample | undefined> = new Array(RING_CAPACITY);
@@ -125,6 +134,7 @@ export class VolatilityEngine {
   private cusumNeg = 0;
   private calmStreak = 0;
   private lastFeeSwitchSec = 0;
+  private lastSampleTimestampSec: number | null = null;
 
   constructor(initialLastFeeSwitchSec = 0) {
     this.lastFeeSwitchSec = initialLastFeeSwitchSec;
@@ -147,12 +157,20 @@ export class VolatilityEngine {
   public pushSample(sample: PriceSample): { snapshot: VolatilitySnapshot; shouldSwitchOnChain: boolean } {
     const prevRegime = this.regime;
 
-    if (!Number.isFinite(sample.midPrice) || sample.midPrice <= 0) {
+    // Cold-start & numerical safety guard
+    if (!Number.isFinite(sample.midPrice) || sample.midPrice <= 0 || !Number.isFinite(sample.timestampSec)) {
       this.regime = "CALM";
       this.sigma = 0;
       this.calmStreak = 0;
-      return { snapshot: this.snapshot(), shouldSwitchOnChain: false };
+      return { snapshot: this.snapshot(sample.timestampSec), shouldSwitchOnChain: false };
     }
+
+    // Strict timestamp monotonicity guard: ignore duplicate or out-of-order samples
+    // so repeated identical polls cannot inject artificial r_t = 0 dilution.
+    if (this.lastSampleTimestampSec !== null && sample.timestampSec <= this.lastSampleTimestampSec) {
+      return { snapshot: this.snapshot(this.lastSampleTimestampSec), shouldSwitchOnChain: false };
+    }
+    this.lastSampleTimestampSec = sample.timestampSec;
 
     this.buffer[this.writeIndex] = sample;
     this.writeIndex = (this.writeIndex + 1) % RING_CAPACITY;
@@ -163,7 +181,7 @@ export class VolatilityEngine {
     if (this.count < COLD_START_MIN_SAMPLES) {
       this.regime = "CALM";
       this.sigma = 0;
-      return { snapshot: this.snapshot(), shouldSwitchOnChain: false };
+      return { snapshot: this.snapshot(sample.timestampSec), shouldSwitchOnChain: false };
     }
 
     const samples = this.getSamples();
@@ -180,7 +198,7 @@ export class VolatilityEngine {
     if (rawReturns.length < COLD_START_MIN_SAMPLES - 1) {
       this.regime = "CALM";
       this.sigma = 0;
-      return { snapshot: this.snapshot(), shouldSwitchOnChain: false };
+      return { snapshot: this.snapshot(sample.timestampSec), shouldSwitchOnChain: false };
     }
 
     const winsorized = winsorizeReturns(rawReturns);
@@ -202,13 +220,14 @@ export class VolatilityEngine {
     if (!Number.isFinite(blendedSigma)) {
       this.regime = "CALM";
       this.sigma = 0;
-      return { snapshot: this.snapshot(), shouldSwitchOnChain: false };
+      return { snapshot: this.snapshot(sample.timestampSec), shouldSwitchOnChain: false };
     }
     this.sigma = blendedSigma;
 
-    // Symmetric CUSUM filter with allowance slack k (Lopez de Prado AFML)
-    this.cusumPos = Math.max(0, this.cusumPos + latestReturn - CUSUM_DRIFT_K);
-    this.cusumNeg = Math.min(0, this.cusumNeg + latestReturn + CUSUM_DRIFT_K);
+    // Symmetric CUSUM filter with adaptive median baseline & allowance slack k [lopez_de_prado_afml-p1-010 | p.51]
+    const centered = latestReturn - med;
+    this.cusumPos = Math.min(CUSUM_MAX_ABS, Math.max(0, this.cusumPos + centered - CUSUM_DRIFT_K));
+    this.cusumNeg = Math.max(-CUSUM_MAX_ABS, Math.min(0, this.cusumNeg + centered + CUSUM_DRIFT_K));
     const cusumBreach = this.cusumPos >= CUSUM_THRESHOLD_H || Math.abs(this.cusumNeg) >= CUSUM_THRESHOLD_H;
 
     let shouldSwitchOnChain = false;
@@ -219,7 +238,6 @@ export class VolatilityEngine {
       if (this.sigma >= ENTER_SURGE_SIGMA || cusumBreach) {
         this.regime = "SURGE";
         this.calmStreak = 0;
-        // Reset CUSUM accumulators after trigger so future decay can exit cleanly
         this.cusumPos = 0;
         this.cusumNeg = 0;
         shouldSwitchOnChain = prevRegime !== this.regime && cooldownReady;
@@ -238,13 +256,17 @@ export class VolatilityEngine {
       }
     }
 
-    return { snapshot: this.snapshot(), shouldSwitchOnChain };
+    return { snapshot: this.snapshot(sample.timestampSec), shouldSwitchOnChain };
   }
 
-  public snapshot(): VolatilitySnapshot {
+  public snapshot(referenceNowSec?: number): VolatilitySnapshot {
     const samples = this.getSamples();
-    const lastPrice = samples.length > 0 ? samples[samples.length - 1]!.midPrice : null;
+    const lastSample = samples.length > 0 ? samples[samples.length - 1]! : null;
     const isSurge = this.regime === "SURGE";
+    const nowSec = referenceNowSec ?? Math.floor(Date.now() / 1000);
+    const stale =
+      lastSample === null ? true : nowSec - lastSample.timestampSec > STALE_PRICE_THRESHOLD_SEC;
+
     return {
       regime: this.regime,
       publicFeeBps: isSurge ? SURGE_PUBLIC_FEE_BPS : CALM_PUBLIC_FEE_BPS,
@@ -254,7 +276,9 @@ export class VolatilityEngine {
       volatilityBps: Math.round(this.sigma * 10_000),
       cusumPos: Number(this.cusumPos.toFixed(6)),
       cusumNeg: Number(this.cusumNeg.toFixed(6)),
-      lastPrice,
+      lastPrice: lastSample?.midPrice ?? null,
+      lastSampleTimestampSec: lastSample?.timestampSec ?? null,
+      stale,
       calmStreak: this.calmStreak,
       lastFeeSwitchSec: this.lastFeeSwitchSec,
     };

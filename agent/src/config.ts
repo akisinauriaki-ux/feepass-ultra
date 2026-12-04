@@ -56,6 +56,11 @@ const privateKeySchema = z
   .transform((v) => (v.startsWith("0x") ? v : `0x${v}`))
   .refine((v) => isHex(v) && v.length === 66, "Expected 32-byte private key")
   .transform((v) => v as Hex);
+const boolStringSchema = (defaultVal: "true" | "false") =>
+  z
+    .enum(["true", "false"])
+    .default(defaultVal)
+    .transform((v) => v === "true");
 
 const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(8787),
@@ -67,7 +72,11 @@ const envSchema = z.object({
   SEPOLIA_DEPLOYER_KEY: privateKeySchema,
   ENS_OPERATOR_KEY: privateKeySchema,
   PASS_SIGNER_KEY: privateKeySchema,
+
+  // Slash-demo trust-boundary guard: defaults to safe showcase signer unless explicitly armed
   DEMO_CHEAT_SIGNER_KEY: privateKeySchema.optional(),
+  ALLOW_LIVE_BOND_SLASH_DEMO: boolStringSchema("false"),
+  DEMO_CHEAT_TOKEN: z.string().min(8).optional(),
 
   SEPOLIA_FEEPASS_HOOK: addressSchema.default("0x3f764a5960cc157d46B5455b1e85E5400BF7E080"),
   SEPOLIA_SUBREGISTRY: addressSchema.default("0x6a17893aB76a2802a638c8De16a8CB758BeEa479"),
@@ -82,15 +91,14 @@ const envSchema = z.object({
   HEDERA_HONESTY_VAULT: addressSchema.default("0xD4CbD66B54b1F5e0D1DC23045f2ecAC6A628150b"),
   HEDERA_HCS_TOPIC_ID: z.string().regex(/^\d+\.\d+\.\d+$/).optional(),
 
-  // FinOps & volatility parameters
+  // FinOps, rate-limiting & volatility parameters
   BASE_RESERVE_CAP_TINYBAR: z.coerce.number().int().positive().default(50_000_000), // 0.5 HBAR hourly base reserve
   FALLBACK_HBAR_USD: z.coerce.number().positive().default(0.18),
   VOL_POLL_INTERVAL_MS: z.coerce.number().int().min(5_000).default(30_000),
   PRUNE_POLL_INTERVAL_MS: z.coerce.number().int().min(5_000).default(15_000),
-  ENABLE_BACKGROUND_LOOPS: z
-    .enum(["true", "false"])
-    .default("true")
-    .transform((v) => v === "true"),
+  RATE_LIMIT_PASS_PER_MIN: z.coerce.number().int().min(1).max(600).default(30),
+  RATE_LIMIT_CHEAT_PER_MIN: z.coerce.number().int().min(1).max(60).default(5),
+  ENABLE_BACKGROUND_LOOPS: boolStringSchema("true"),
 });
 
 export type AgentConfig = z.infer<typeof envSchema>;

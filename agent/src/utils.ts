@@ -8,6 +8,39 @@ export class TimeoutError extends Error {
 }
 
 /**
+ * Redacts private keys, Alchemy/Infura RPC tokens, and bearer credentials from any string
+ * before logging or returning error diagnostics across trust boundaries.
+ */
+export function redactSecrets(input: string): string {
+  return input
+    .replace(/(\/v2\/)[A-Za-z0-9_-]{12,}/gi, "$1[REDACTED]")
+    .replace(/([?&](?:api[_-]?key|key|token|secret)=)[^&\s]+/gi, "$1[REDACTED]")
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, "$1[REDACTED]")
+    .replace(/(private[_-]?key["'=:\s]+)(0x)?[0-9a-fA-F]{64}/gi, "$1[REDACTED]");
+}
+
+export type LogLevel = "info" | "warn" | "error";
+
+export function logJson(level: LogLevel, event: string, fields: Record<string, unknown> = {}): void {
+  const sanitized: Record<string, unknown> = {
+    ts: new Date().toISOString(),
+    level,
+    event,
+  };
+  for (const [k, v] of Object.entries(fields)) {
+    sanitized[k] = typeof v === "string" ? redactSecrets(v) : v;
+  }
+  const line = JSON.stringify(sanitized);
+  if (level === "error") {
+    console.error(line);
+  } else if (level === "warn") {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+}
+
+/**
  * Wraps an async operation with a strict AbortController timeout.
  */
 export async function withTimeout<T>(
@@ -88,6 +121,6 @@ export function formatTinybarsToHbar(tinybars: number | bigint): string {
 }
 
 export function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  return String(err);
+  const raw = err instanceof Error ? err.message : String(err);
+  return redactSecrets(raw);
 }
