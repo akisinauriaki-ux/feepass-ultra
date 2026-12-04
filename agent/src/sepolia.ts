@@ -1,0 +1,357 @@
+import {
+  createPublicClient,
+  createWalletClient,
+  getAddress,
+  http,
+  type Address,
+  type Hex,
+  type PublicClient,
+  type WalletClient,
+} from "viem";
+import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
+import { sepolia } from "viem/chains";
+import { FEE_PASS_HOOK_ABI, FEE_PASS_SUBREGISTRY_ABI, STATE_VIEW_ABI } from "./abis.js";
+import {
+  CANONICAL_SEPOLIA_STATE_VIEW,
+  EXPECTED_DOMAIN_SEPARATOR,
+  TIMEOUTS_MS,
+  VIP_ROLE,
+  type AgentConfig,
+} from "./config.js";
+import { withRetry, withTimeout } from "./utils.js";
+import { sqrtPriceX96ToEthUsd, type PriceSample } from "./volatility.js";
+
+export interface PoolSnapshot {
+  sqrtPriceX96: bigint;
+  tick: number;
+  liquidity: bigint;
+  midPriceEthUsd: number;
+  publicDynamicFee: number;
+  blockNumber: bigint;
+}
+
+export interface SepoliaHealth {
+  ok: boolean;
+  blockNumber: string | null;
+  hookCodePresent: boolean;
+  subregistryCodePresent: boolean;
+  domainSeparatorMatch: boolean;
+  error: string | null;
+}
+
+export interface SepoliaAdapter {
+  readonly ensOperatorAddress: Address;
+  readonly deployerAddress: Address;
+  getPoolSnapshot(): Promise<PoolSnapshot>;
+  preseedHistoricalPrices(maxBlocks?: number): Promise<PriceSample[]>;
+  mintEnsSlot(label: string, holder: Address, expirySec: number): Promise<Hex>;
+  pruneEnsSlot(label: string): Promise<Hex>;
+  setDynamicPublicFee(newFeeBps: number): Promise<Hex>;
+  checkHealth(): Promise<SepoliaHealth>;
+}
+
+/**
+ * Sepolia viem adapter with a strict single-writer serialized nonce queue for ENS_OPERATOR
+ * so concurrent mintSlot / pruneSlot transactions can never collide on nonces.
+ */
+export class SepoliaClient implements SepoliaAdapter {
+  private readonly publicClient: PublicClient;
+  private readonly ensWalletClient: WalletClient;
+  private readonly deployerWalletClient: WalletClient;
+  private readonly ensAccount: PrivateKeyAccount;
+  private readonly deployerAccount: PrivateKeyAccount;
+  private readonly hookAddress: Address;
+  private readonly subregistryAddress: Address;
+  private readonly poolId: Hex;
+
+  // Single-writer serialized execution chains (zero nonce collisions)
+  private ensQueue: Promise<unknown> = Promise.resolve();
+  private deployerQueue: Promise<unknown> = Promise.resolve();
+
+  public readonly ensOperatorAddress: Address;
+  public readonly deployerAddress: Address;
+
+  constructor(config: AgentConfig) {
+    this.hookAddress = config.SEPOLIA_FEEPASS_HOOK;
+    this.subregistryAddress = config.SEPOLIA_SUBREGISTRY;
+    this.poolId = config.SEPOLIA_POOL_ID;
+
+    this.ensAccount = privateKeyToAccount(config.ENS_OPERATOR_KEY);
+    this.deployerAccount = privateKeyToAccount(config.SEPOLIA_DEPLOYER_KEY);
+    this.ensOperatorAddress = this.ensAccount.address;
+    this.deployerAddress = this.deployerAccount.address;
+
+    const transport = http(config.SEPOLIA_RPC_URL, { retryCount: 0 });
+    this.publicClient = createPublicClient({ chain: sepolia, transport });
+    this.ensWalletClient = createWalletClient({
+      account: this.ensAccount,
+      chain: sepolia,
+      transport,
+    });
+    this.deployerWalletClient = createWalletClient({
+      account: this.deployerAccount,
+      chain: sepolia,
+      transport,
+    });
+  }
+
+  private enqueueEns<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.ensQueue.then(task, task);
+    this.ensQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private enqueueDeployer<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.deployerQueue.then(task, task);
+    this.deployerQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  public async getPoolSnapshot(): Promise<PoolSnapshot> {
+    return withRetry(
+      () =>
+        withTimeout(
+          async () => {
+            const [blockNumber, slot0, liquidity, publicFee] = await Promise.all([
+              this.publicClient.getBlockNumber(),
+              this.publicClient.readContract({
+                address: CANONICAL_SEPOLIA_STATE_VIEW,
+                abi: STATE_VIEW_ABI,
+                functionName: "getSlot0",
+                args: [this.poolId],
+              }),
+              this.publicClient.readContract({
+                address: CANONICAL_SEPOLIA_STATE_VIEW,
+                abi: STATE_VIEW_ABI,
+                functionName: "getLiquidity",
+                args: [this.poolId],
+              }),
+              this.publicClient.readContract({
+                address: this.hookAddress,
+                abi: FEE_PASS_HOOK_ABI,
+                functionName: "publicDynamicFee",
+              }),
+            ]);
+
+            const [sqrtPriceX96, tick] = slot0;
+            return {
+              sqrtPriceX96,
+              tick: Number(tick),
+              liquidity,
+              midPriceEthUsd: sqrtPriceX96ToEthUsd(sqrtPriceX96),
+              publicDynamicFee: Number(publicFee),
+              blockNumber,
+            };
+          },
+          TIMEOUTS_MS.sepoliaRead,
+          "Sepolia getPoolSnapshot",
+        ),
+      { label: "Sepolia getPoolSnapshot" },
+    );
+  }
+
+  public async preseedHistoricalPrices(maxBlocks = 20): Promise<PriceSample[]> {
+    const samples: PriceSample[] = [];
+    try {
+      const latestBlock = await withTimeout(
+        () => this.publicClient.getBlockNumber(),
+        TIMEOUTS_MS.sepoliaRead,
+        "Sepolia getBlockNumber",
+      );
+      const latestNowSec = Math.floor(Date.now() / 1000);
+      const startBlock = latestBlock > BigInt(maxBlocks) ? latestBlock - BigInt(maxBlocks) : 1n;
+
+      // Sample up to 6 spaced blocks across the last `maxBlocks` to keep startup fast & RPC-polite
+      const step = Math.max(1, Math.floor(maxBlocks / 5));
+      for (let b = startBlock; b <= latestBlock; b += BigInt(step)) {
+        try {
+          const slot0 = await withTimeout(
+            () =>
+              this.publicClient.readContract({
+                address: CANONICAL_SEPOLIA_STATE_VIEW,
+                abi: STATE_VIEW_ABI,
+                functionName: "getSlot0",
+                args: [this.poolId],
+                blockNumber: b,
+              }),
+            TIMEOUTS_MS.sepoliaRead,
+            "Sepolia historical slot0",
+          );
+          const price = sqrtPriceX96ToEthUsd(slot0[0]);
+          if (price > 0) {
+            const blocksAgo = Number(latestBlock - b);
+            samples.push({
+              timestampSec: latestNowSec - blocksAgo * 12,
+              midPrice: price,
+            });
+          }
+        } catch {
+          // Non-archive RPCs may prune historical state; gracefully skip older blocks
+        }
+      }
+    } catch {
+      // Cold-start fallback handled deterministically by VolatilityEngine (CALM 3000 bps)
+    }
+    return samples;
+  }
+
+  public async mintEnsSlot(label: string, holder: Address, expirySec: number): Promise<Hex> {
+    const checksummedHolder = getAddress(holder);
+    return this.enqueueEns(async () => {
+      const txHash = await withTimeout(
+        async () => {
+          // Pre-flight simulateContract before writeContract [go_relayer_viem_wagmi-p3-001 | p.43]
+          const { request } = await this.publicClient.simulateContract({
+            account: this.ensAccount,
+            address: this.subregistryAddress,
+            abi: FEE_PASS_SUBREGISTRY_ABI,
+            functionName: "mintSlot",
+            args: [label, checksummedHolder, VIP_ROLE, BigInt(expirySec)],
+          });
+          const nonce = await this.publicClient.getTransactionCount({
+            address: this.ensAccount.address,
+            blockTag: "pending",
+          });
+          const hash = await this.ensWalletClient.writeContract({
+            ...request,
+            account: this.ensAccount,
+            chain: sepolia,
+            nonce,
+          });
+          const receipt = await this.publicClient.waitForTransactionReceipt({
+            hash,
+            confirmations: 1,
+            timeout: TIMEOUTS_MS.sepoliaWrite - 2_000,
+          });
+          if (receipt.status !== "success") {
+            throw new Error(`Sepolia mintSlot reverted in tx ${hash}`);
+          }
+          return hash;
+        },
+        TIMEOUTS_MS.sepoliaWrite,
+        `Sepolia mintSlot(${label})`,
+      );
+      return txHash;
+    });
+  }
+
+  public async pruneEnsSlot(label: string): Promise<Hex> {
+    return this.enqueueEns(async () => {
+      const txHash = await withTimeout(
+        async () => {
+          // Pre-flight simulateContract before writeContract [go_relayer_viem_wagmi-p3-002 | p.44]
+          const { request } = await this.publicClient.simulateContract({
+            account: this.ensAccount,
+            address: this.subregistryAddress,
+            abi: FEE_PASS_SUBREGISTRY_ABI,
+            functionName: "pruneSlot",
+            args: [label],
+          });
+          const nonce = await this.publicClient.getTransactionCount({
+            address: this.ensAccount.address,
+            blockTag: "pending",
+          });
+          const hash = await this.ensWalletClient.writeContract({
+            ...request,
+            account: this.ensAccount,
+            chain: sepolia,
+            nonce,
+          });
+          const receipt = await this.publicClient.waitForTransactionReceipt({
+            hash,
+            confirmations: 1,
+            timeout: TIMEOUTS_MS.sepoliaWrite - 2_000,
+          });
+          if (receipt.status !== "success") {
+            throw new Error(`Sepolia pruneSlot reverted in tx ${hash}`);
+          }
+          return hash;
+        },
+        TIMEOUTS_MS.sepoliaWrite,
+        `Sepolia pruneSlot(${label})`,
+      );
+      return txHash;
+    });
+  }
+
+  public async setDynamicPublicFee(newFeeBps: number): Promise<Hex> {
+    return this.enqueueDeployer(async () => {
+      const txHash = await withTimeout(
+        async () => {
+          // Pre-flight simulateContract before writeContract [go_relayer_viem_wagmi-p3-002 | p.44]
+          const { request } = await this.publicClient.simulateContract({
+            account: this.deployerAccount,
+            address: this.hookAddress,
+            abi: FEE_PASS_HOOK_ABI,
+            functionName: "setDynamicPublicFee",
+            args: [newFeeBps],
+          });
+          const nonce = await this.publicClient.getTransactionCount({
+            address: this.deployerAccount.address,
+            blockTag: "pending",
+          });
+          const hash = await this.deployerWalletClient.writeContract({
+            ...request,
+            account: this.deployerAccount,
+            chain: sepolia,
+            nonce,
+          });
+          const receipt = await this.publicClient.waitForTransactionReceipt({
+            hash,
+            confirmations: 1,
+            timeout: TIMEOUTS_MS.sepoliaWrite - 2_000,
+          });
+          if (receipt.status !== "success") {
+            throw new Error(`Sepolia setDynamicPublicFee reverted in tx ${hash}`);
+          }
+          return hash;
+        },
+        TIMEOUTS_MS.sepoliaWrite,
+        `Sepolia setDynamicPublicFee(${newFeeBps})`,
+      );
+      return txHash;
+    });
+  }
+
+  public async checkHealth(): Promise<SepoliaHealth> {
+    try {
+      return await withTimeout(
+        async () => {
+          const [blockNumber, hookCode, subCode, domainSep] = await Promise.all([
+            this.publicClient.getBlockNumber(),
+            this.publicClient.getCode({ address: this.hookAddress }),
+            this.publicClient.getCode({ address: this.subregistryAddress }),
+            this.publicClient.readContract({
+              address: this.hookAddress,
+              abi: FEE_PASS_HOOK_ABI,
+              functionName: "DOMAIN_SEPARATOR",
+            }),
+          ]);
+          const hookCodePresent = Boolean(hookCode && hookCode !== "0x");
+          const subregistryCodePresent = Boolean(subCode && subCode !== "0x");
+          const domainSeparatorMatch =
+            domainSep.toLowerCase() === EXPECTED_DOMAIN_SEPARATOR.toLowerCase();
+          return {
+            ok: hookCodePresent && subregistryCodePresent && domainSeparatorMatch,
+            blockNumber: blockNumber.toString(),
+            hookCodePresent,
+            subregistryCodePresent,
+            domainSeparatorMatch,
+            error: null,
+          };
+        },
+        TIMEOUTS_MS.sepoliaRead,
+        "Sepolia checkHealth",
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        blockNumber: null,
+        hookCodePresent: false,
+        subregistryCodePresent: false,
+        domainSeparatorMatch: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+}

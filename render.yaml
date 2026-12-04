@@ -1,0 +1,45 @@
+services:
+  - type: web
+    name: feepass-ultra-agent
+    runtime: node
+    plan: free
+    rootDir: agent
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: 24.14.0
+      - key: HOST
+        value: 0.0.0.0
+      - key: SQLITE_PATH
+        value: /tmp/feepass.db
+      - key: SEPOLIA_FEEPASS_HOOK
+        value: "0x3f764a5960cc157d46B5455b1e85E5400BF7E080"
+      - key: SEPOLIA_SUBREGISTRY
+        value: "0x6a17893aB76a2802a638c8De16a8CB758BeEa479"
+      - key: SEPOLIA_POOL_ID
+        value: "0x58fa8575cc5a8b6e831466f0d88517a4c372d6abbc4a4c03e8209aaf119aad84"
+      - key: HEDERA_HONESTY_VAULT
+        value: "0xD4CbD66B54b1F5e0D1DC23045f2ecAC6A628150b"
+      - key: HEDERA_RPC_URL
+        value: "https://testnet.hashio.io/api"
+      - key: HEDERA_MIRROR_URL
+        value: "https://testnet.mirrornode.hedera.com"
+      - key: HEDERA_ACCOUNT_ID
+        value: "0.0.11718267"
+      - key: HEDERA_HCS_TOPIC_ID
+        value: "0.0.11730387"
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: SEPOLIA_RPC_URL
+        sync: false
+      - key: SEPOLIA_DEPLOYER_KEY
+        sync: false
+      - key: ENS_OPERATOR_KEY
+        sync: false
+      - key: PASS_SIGNER_KEY
+        sync: false
+      - key: HEDERA_DEPLOYER_KEY
+        sync: false
