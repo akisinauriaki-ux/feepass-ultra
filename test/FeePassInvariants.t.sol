@@ -181,13 +181,13 @@ contract FeePassInvariantHandler is Test {
 
     function actionDepositBond(uint256 tinybars) external {
         tinybars = bound(tinybars, 1, 10e8); // 1 tinybar to 10 HBAR
-        uint256 weiAmt = tinybars * vault.TINYBAR_WEI();
+        uint256 weiAmt = tinybars * vault.MIN_UNIT();
         vm.deal(address(this), address(this).balance + weiAmt);
         vault.depositBond{value: weiAmt}();
     }
 
     function actionSlashEquivocationAndTrySwappedReplay() external {
-        if (vault.activeBond() < vault.TINYBAR_WEI()) return;
+        if (vault.activeBond() < vault.MIN_UNIT()) return;
         uint64 win = nextWindow++;
         uint64 nowTs = uint64(block.timestamp);
 
@@ -234,14 +234,14 @@ contract FeePassInvariantHandler is Test {
 
     function actionOwnerUnbondCycle(uint256 fractionBps) external {
         uint256 active = vault.activeBond();
-        if (active < vault.TINYBAR_WEI()) return;
+        if (active < vault.MIN_UNIT()) return;
         fractionBps = bound(fractionBps, 100, 10_000);
-        uint256 amt = (((active * fractionBps) / 10_000) / vault.TINYBAR_WEI()) * vault.TINYBAR_WEI();
-        if (amt < vault.TINYBAR_WEI()) return;
+        uint256 amt = (((active * fractionBps) / 10_000) / vault.MIN_UNIT()) * vault.MIN_UNIT();
+        if (amt < vault.MIN_UNIT()) return;
 
         vault.requestWithdraw(amt);
         vm.warp(block.timestamp + 1 days);
-        if (vault.pendingWithdrawAmount() > 0 && vault.activeBond() >= vault.TINYBAR_WEI()) {
+        if (vault.pendingWithdrawAmount() > 0 && vault.activeBond() >= vault.MIN_UNIT()) {
             vault.completeWithdraw(payable(address(0xD00D)));
         }
     }
@@ -291,7 +291,7 @@ contract FeePassInvariantsTest is StdInvariant, Test {
     function invariant_burnedHbarStrictlyMonotonicAndUnwithdrawable() public view {
         HonestyBondVault v = handler.vault();
         assertGe(v.totalPermanentlyBurned(), handler.ghostPrevBurned(), "Burned HBAR must be monotonic");
-        assertEq(v.totalPermanentlyBurned() % v.TINYBAR_WEI(), 0, "Burned HBAR must stay tinybar-aligned");
+        assertEq(v.totalPermanentlyBurned() % v.MIN_UNIT(), 0, "Burned HBAR must stay tinybar-aligned");
         assertGe(
             address(v).balance,
             v.activeBond() + v.totalPermanentlyBurned() + v.totalClaimableBounties(),

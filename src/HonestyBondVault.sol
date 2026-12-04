@@ -18,7 +18,6 @@ contract HonestyBondVault is Ownable2Step, ReentrancyGuard {
     // -------------------------------------------------------------------------
     // Constants
     // -------------------------------------------------------------------------
-    uint256 public constant TINYBAR_WEI = 1e10;
     uint256 public constant BPS_DENOM = 10_000;
     uint256 public constant BOUNTY_BPS = 2_000; // 20% to whistleblower, 80% burned
     uint8 public constant MAX_SLOTS = 10;
@@ -28,6 +27,9 @@ contract HonestyBondVault is Ownable2Step, ReentrancyGuard {
     // -------------------------------------------------------------------------
     // Immutables (Zero retroactive admin rug)
     // -------------------------------------------------------------------------
+    /// @notice Minimum aligned value unit: `1` tinybar on Hedera EVM (295/296, where msg.value
+    ///         is already in 8-decimal tinybars) and `1e10` wei on 18-decimal EVMs.
+    uint256 public immutable MIN_UNIT;
     address public immutable PASS_SIGNER;
     address public immutable TARGET_HOOK;
     bytes32 public immutable TARGET_DOMAIN_SEPARATOR;
@@ -104,6 +106,7 @@ contract HonestyBondVault is Ownable2Step, ReentrancyGuard {
             revert InvalidConfig();
         }
 
+        MIN_UNIT = (block.chainid == 295 || block.chainid == 296) ? 1 : 1e10;
         PASS_SIGNER = _passSigner;
         TARGET_HOOK = _targetHook;
         TARGET_DOMAIN_SEPARATOR =
@@ -128,7 +131,7 @@ contract HonestyBondVault is Ownable2Step, ReentrancyGuard {
     }
 
     function _recordDeposit(address sender, uint256 amount) internal {
-        if (amount < TINYBAR_WEI || amount % TINYBAR_WEI != 0) revert NotTinybarAligned();
+        if (amount < MIN_UNIT || amount % MIN_UNIT != 0) revert NotTinybarAligned();
         activeBond += amount;
         emit BondDeposited(sender, amount);
     }
@@ -221,7 +224,7 @@ contract HonestyBondVault is Ownable2Step, ReentrancyGuard {
     // -------------------------------------------------------------------------
 
     function requestWithdraw(uint256 amount) external onlyOwner {
-        if (amount < TINYBAR_WEI || amount % TINYBAR_WEI != 0) revert NotTinybarAligned();
+        if (amount < MIN_UNIT || amount % MIN_UNIT != 0) revert NotTinybarAligned();
         if (amount > activeBond) revert WithdrawExceedsBond();
 
         pendingWithdrawAmount = amount;
@@ -275,10 +278,10 @@ contract HonestyBondVault is Ownable2Step, ReentrancyGuard {
         if (slashedProofs[proofId]) revert ProofAlreadySlashed();
 
         uint256 totalSlash = _alignTinybar((activeBond * SLASH_BPS) / BPS_DENOM);
-        if (totalSlash < TINYBAR_WEI && activeBond >= TINYBAR_WEI) {
+        if (totalSlash < MIN_UNIT && activeBond >= MIN_UNIT) {
             totalSlash = _alignTinybar(activeBond);
         }
-        if (totalSlash < TINYBAR_WEI) revert InsufficientBondToSlash();
+        if (totalSlash < MIN_UNIT) revert InsufficientBondToSlash();
 
         uint256 bounty = _alignTinybar((totalSlash * BOUNTY_BPS) / BPS_DENOM);
         uint256 burnAmt = totalSlash - bounty;
@@ -302,7 +305,7 @@ contract HonestyBondVault is Ownable2Step, ReentrancyGuard {
         }
     }
 
-    function _alignTinybar(uint256 amt) internal pure returns (uint256) {
-        return amt - (amt % TINYBAR_WEI);
+    function _alignTinybar(uint256 amt) internal view returns (uint256) {
+        return amt - (amt % MIN_UNIT);
     }
 }

@@ -159,7 +159,7 @@ contract FeePassSymbolicTest is Test {
         vault.slashEquivocation(a, abi.encodePacked(ra, sa, va), b, abi.encodePacked(rb, sb, vb));
 
         assertTrue(vault.activeBond() < beforeActive);
-        assertEq(vault.totalPermanentlyBurned() % vault.TINYBAR_WEI(), 0);
+        assertEq(vault.totalPermanentlyBurned() % vault.MIN_UNIT(), 0);
         assertTrue(
             address(vault).balance >= vault.activeBond() + vault.totalPermanentlyBurned() + vault.totalClaimableBounties()
         );

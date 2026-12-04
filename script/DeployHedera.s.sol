@@ -36,6 +36,7 @@ contract DeployHedera is Script {
         );
 
         if (initialBondWei > 0) {
+            // Note: Inside Hedera EVM simulation, deploy only; fund via separate tx (--slow)
             vault.depositBond{value: initialBondWei}();
         }
 

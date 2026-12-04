@@ -5,6 +5,10 @@ cache/
 cache_forge/
 lib/
 broadcast/*/dry-run/
+broadcast/**/run-[0-9]*.json
+broadcast/**/run-latest.*.json
+broadcast/**/*.lock
+HANDOFF_NEXT_CHAT.md
 lcov.info
 
 # Environment & local secrets (NEVER commit burner keys!)

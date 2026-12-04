@@ -90,7 +90,7 @@ contract HonestyBondVaultTest is Test {
         assertEq(vault.activeBond(), 5 ether);
         assertEq(vault.totalPermanentlyBurned(), 4 ether);
         assertEq(challenger.balance - chBefore, 1 ether);
-        assertEq(vault.totalPermanentlyBurned() % vault.TINYBAR_WEI(), 0);
+        assertEq(vault.totalPermanentlyBurned() % vault.MIN_UNIT(), 0);
 
         // Swapped order (B, A) MUST revert with ProofAlreadySlashed!
         vm.prank(challenger);
@@ -168,6 +168,24 @@ contract HonestyBondVaultTest is Test {
     function test_tinybarAlignmentEnforced() public {
         vm.expectRevert(HonestyBondVault.NotTinybarAligned.selector);
         vault.depositBond{value: 1e10 + 1}();
+    }
+
+    function test_hederaChainId296NativeTinybarDepositAndSlash() public {
+        vm.chainId(296);
+        HonestyBondVault hederaVault = new HonestyBondVault(
+            address(this), agentSigner, MOCK_HOOK, TARGET_POOL_ID, MAX_N0, MAX_N1, UNBOND_DELAY, 5_000
+        );
+        assertEq(hederaVault.MIN_UNIT(), 1, "Hedera EVM msg.value is already 8-dec tinybars");
+        // 5 HBAR = 500_000_000 tinybars inside Hedera EVM!
+        hederaVault.depositBond{value: 500_000_000}();
+        assertEq(hederaVault.activeBond(), 500_000_000);
+
+        FeePassTypes.PassTicket memory bad = _validTicket(11, address(0x1234));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(AGENT_PK, hederaVault.ticketDigest(bad));
+        vm.prank(challenger);
+        hederaVault.slashIllegalSlot(bad, abi.encodePacked(r, s, v));
+        assertEq(hederaVault.activeBond(), 250_000_000);
+        assertEq(hederaVault.totalPermanentlyBurned(), 200_000_000);
     }
 
     /// @notice Cross-checks Solidity EIP-712 digest against exact `cast wallet sign --data` fixture.
