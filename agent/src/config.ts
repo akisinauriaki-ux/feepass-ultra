@@ -69,6 +69,7 @@ const envSchema = z.object({
   SQLITE_PATH: z.string().default(path.join(agentRoot, "data", "feepass.db")),
 
   SEPOLIA_RPC_URL: z.string().url(),
+  SEPOLIA_RPC_FALLBACK_URL: z.string().url().optional(),
   SEPOLIA_DEPLOYER_KEY: privateKeySchema,
   ENS_OPERATOR_KEY: privateKeySchema,
   PASS_SIGNER_KEY: privateKeySchema,
@@ -98,6 +99,7 @@ const envSchema = z.object({
   PRUNE_POLL_INTERVAL_MS: z.coerce.number().int().min(5_000).default(15_000),
   RATE_LIMIT_PASS_PER_MIN: z.coerce.number().int().min(1).max(600).default(30),
   RATE_LIMIT_CHEAT_PER_MIN: z.coerce.number().int().min(1).max(60).default(5),
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(5).default(1),
   ENABLE_BACKGROUND_LOOPS: boolStringSchema("true"),
 });
 

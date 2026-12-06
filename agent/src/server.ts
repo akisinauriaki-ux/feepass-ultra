@@ -11,7 +11,11 @@ const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 class SlidingWindowRateLimiter {
   private readonly hits = new Map<string, number[]>();
 
-  public check(key: string, maxRequests: number, nowMs = Date.now()): { allowed: boolean; retryAfterSec: number } {
+  public check(
+    key: string,
+    maxRequests: number,
+    nowMs = Date.now(),
+  ): { allowed: boolean; retryAfterSec: number; remaining: number; limit: number } {
     const cutoff = nowMs - RATE_WINDOW_MS;
     if (this.hits.size >= RATE_MAP_MAX_KEYS && !this.hits.has(key)) {
       // Evict stale buckets first to keep memory strictly bounded
@@ -35,20 +39,41 @@ class SlidingWindowRateLimiter {
       const oldestInWindow = recent[0] ?? nowMs;
       const retryAfterSec = Math.max(1, Math.ceil((oldestInWindow + RATE_WINDOW_MS - nowMs) / 1000));
       this.hits.set(key, recent);
-      return { allowed: false, retryAfterSec };
+      return { allowed: false, retryAfterSec, remaining: 0, limit: maxRequests };
     }
     recent.push(nowMs);
     this.hits.set(key, recent);
-    return { allowed: true, retryAfterSec: 0 };
+    return {
+      allowed: true,
+      retryAfterSec: 0,
+      remaining: Math.max(0, maxRequests - recent.length),
+      limit: maxRequests,
+    };
   }
 }
 
-function getClientIp(req: IncomingMessage): string {
-  const forwarded = req.headers["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded.trim()) {
-    return forwarded.split(",")[0]!.trim();
+/**
+ * Extracts client IP without trusting spoofable leftmost X-Forwarded-For values.
+ * Behind `trustProxyHops` trusted reverse proxies (e.g. 1 on Render), reads the proxy-appended
+ * entry from the right; when `trustProxyHops === 0`, uses req.socket.remoteAddress directly.
+ */
+export function extractTrustedClientIp(req: IncomingMessage, trustProxyHops: number): string {
+  const hops = Math.max(0, Math.floor(trustProxyHops));
+  if (hops > 0) {
+    const forwarded = req.headers["x-forwarded-for"];
+    const raw = Array.isArray(forwarded) ? forwarded.join(",") : forwarded;
+    if (typeof raw === "string" && raw.trim()) {
+      const parts = raw
+        .split(",")
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0);
+      if (parts.length > 0) {
+        const idx = Math.max(0, parts.length - hops);
+        return parts[idx]!;
+      }
+    }
   }
-  return req.socket.remoteAddress ?? "unknown";
+  return req.socket?.remoteAddress ?? "unknown";
 }
 
 function setSecurityAndCorsHeaders(res: ServerResponse, requestId: string): void {
@@ -60,14 +85,16 @@ function setSecurityAndCorsHeaders(res: ServerResponse, requestId: string): void
   );
   res.setHeader(
     "Access-Control-Expose-Headers",
-    "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Retry-After, X-Request-Id",
+    "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Retry-After, X-Request-Id, X-RateLimit-Limit, X-RateLimit-Remaining",
   );
-  // Defense-in-depth HTTP security headers
+  // Defense-in-depth HTTP security & caching headers
   res.setHeader("X-Request-Id", requestId);
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("Content-Security-Policy", "default-src 'none'");
+  res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  res.setHeader("Cache-Control", "no-store");
 }
 
 function sendJson(res: ServerResponse, requestId: string, result: HttpResult): void {
@@ -139,6 +166,7 @@ export interface AgentHttpServerOptions {
   publicBaseUrl?: string;
   rateLimitPassPerMin?: number;
   rateLimitCheatPerMin?: number;
+  trustProxyHops?: number;
 }
 
 export function createAgentHttpServer(
@@ -148,6 +176,7 @@ export function createAgentHttpServer(
   const rateLimiter = new SlidingWindowRateLimiter();
   const maxPassPerMin = options.rateLimitPassPerMin ?? 30;
   const maxCheatPerMin = options.rateLimitCheatPerMin ?? 5;
+  const trustProxyHops = options.trustProxyHops ?? 1;
 
   const server = http.createServer(async (req, res) => {
     const startMs = Date.now();
@@ -226,7 +255,12 @@ export function createAgentHttpServer(
       }
 
       if (method === "POST" && pathname === "/v1/demo/simulate-cheat") {
-        const rl = rateLimiter.check(`cheat:${getClientIp(req)}`, maxCheatPerMin);
+        const rl = rateLimiter.check(
+          `cheat:${extractTrustedClientIp(req, trustProxyHops)}`,
+          maxCheatPerMin,
+        );
+        res.setHeader("X-RateLimit-Limit", String(rl.limit));
+        res.setHeader("X-RateLimit-Remaining", String(rl.remaining));
         if (!rl.allowed) {
           respond({
             status: 429,
@@ -262,7 +296,12 @@ export function createAgentHttpServer(
           return;
         }
 
-        const rl = rateLimiter.check(`pass:${getClientIp(req)}`, maxPassPerMin);
+        const rl = rateLimiter.check(
+          `pass:${extractTrustedClientIp(req, trustProxyHops)}`,
+          maxPassPerMin,
+        );
+        res.setHeader("X-RateLimit-Limit", String(rl.limit));
+        res.setHeader("X-RateLimit-Remaining", String(rl.remaining));
         if (!rl.allowed) {
           respond({
             status: 429,

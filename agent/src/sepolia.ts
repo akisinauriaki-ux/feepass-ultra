@@ -1,8 +1,11 @@
 import {
   createPublicClient,
   createWalletClient,
+  fallback,
   getAddress,
   http,
+  keccak256,
+  toBytes,
   type Address,
   type Hex,
   type PublicClient,
@@ -14,6 +17,7 @@ import { FEE_PASS_HOOK_ABI, FEE_PASS_SUBREGISTRY_ABI, STATE_VIEW_ABI } from "./a
 import {
   CANONICAL_SEPOLIA_STATE_VIEW,
   EXPECTED_DOMAIN_SEPARATOR,
+  MAX_SLOTS,
   TIMEOUTS_MS,
   VIP_ROLE,
   type AgentConfig,
@@ -39,11 +43,19 @@ export interface SepoliaHealth {
   error: string | null;
 }
 
+export interface OnChainSlotState {
+  slotId: number;
+  slotLabel: string;
+  owner: Address | null;
+  expiry: number;
+}
+
 export interface SepoliaAdapter {
   readonly ensOperatorAddress: Address;
   readonly deployerAddress: Address;
   getPoolSnapshot(): Promise<PoolSnapshot>;
   preseedHistoricalPrices(maxBlocks?: number): Promise<PriceSample[]>;
+  readActiveEnsSlots?(): Promise<OnChainSlotState[]>;
   mintEnsSlot(label: string, holder: Address, expirySec: number): Promise<Hex>;
   pruneEnsSlot(label: string): Promise<Hex>;
   setDynamicPublicFee(newFeeBps: number): Promise<Hex>;
@@ -90,7 +102,23 @@ export class SepoliaClient implements SepoliaAdapter {
     this.ensOperatorAddress = this.ensAccount.address;
     this.deployerAddress = this.deployerAccount.address;
 
-    const transport = http(config.SEPOLIA_RPC_URL, { retryCount: 0 });
+    const isLocalRpc =
+      config.SEPOLIA_RPC_URL.includes("127.0.0.1") || config.SEPOLIA_RPC_URL.includes("localhost");
+    const fallbackUrl =
+      config.SEPOLIA_RPC_FALLBACK_URL ??
+      (!isLocalRpc && !config.SEPOLIA_RPC_URL.includes("publicnode.com")
+        ? "https://ethereum-sepolia-rpc.publicnode.com"
+        : undefined);
+    // Multi-RPC fallback transport for read/write resilience [go_relayer_viem_wagmi-p2-007 | p.28]
+    const transport = fallbackUrl
+      ? fallback(
+          [
+            http(config.SEPOLIA_RPC_URL, { retryCount: 0 }),
+            http(fallbackUrl, { retryCount: 0 }),
+          ],
+          { rank: true },
+        )
+      : http(config.SEPOLIA_RPC_URL, { retryCount: 0 });
     this.publicClient = createPublicClient({ chain: sepolia, transport });
     this.ensWalletClient = createWalletClient({
       account: this.ensAccount,
@@ -372,6 +400,49 @@ export class SepoliaClient implements SepoliaAdapter {
         throw err;
       }
     });
+  }
+
+  public async readActiveEnsSlots(): Promise<OnChainSlotState[]> {
+    const zero = "0x0000000000000000000000000000000000000000";
+    return withTimeout(
+      async () => {
+        const calls = Array.from({ length: MAX_SLOTS }, (_, i) => {
+          const id = BigInt(keccak256(toBytes(`vip-${i + 1}`)));
+          return [
+            {
+              address: this.subregistryAddress,
+              abi: FEE_PASS_SUBREGISTRY_ABI,
+              functionName: "getOwner" as const,
+              args: [id],
+            },
+            {
+              address: this.subregistryAddress,
+              abi: FEE_PASS_SUBREGISTRY_ABI,
+              functionName: "getExpiry" as const,
+              args: [id],
+            },
+          ];
+        }).flat();
+        const results = await this.publicClient.multicall({
+          allowFailure: false,
+          contracts: calls,
+        });
+        const out: OnChainSlotState[] = [];
+        for (let i = 0; i < MAX_SLOTS; i += 1) {
+          const ownerRaw = results[i * 2] as Address;
+          const expiryRaw = results[i * 2 + 1] as bigint;
+          out.push({
+            slotId: i + 1,
+            slotLabel: `vip-${i + 1}`,
+            owner: ownerRaw.toLowerCase() === zero ? null : getAddress(ownerRaw),
+            expiry: Number(expiryRaw),
+          });
+        }
+        return out;
+      },
+      TIMEOUTS_MS.sepoliaRead,
+      "Sepolia readActiveEnsSlots",
+    );
   }
 
   public async checkHealth(): Promise<SepoliaHealth> {

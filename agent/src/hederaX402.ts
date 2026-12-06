@@ -90,6 +90,75 @@ export interface HcsLogReceipt {
   estimatedFeeTinybar: number;
 }
 
+export interface HcsReconciledEvent {
+  sequenceNumber: number;
+  consensusTimestamp: string;
+  type: string;
+  windowId?: number;
+  slotId?: number;
+  slotLabel?: string;
+  holder?: string;
+  priceHbarTiny?: number;
+  hederaTxId?: string;
+  ensMintTx?: string;
+  ensPruneTx?: string;
+  ts?: number;
+}
+
+const MAX_PAYMENT_HEADER_BYTES = 16 * 1024;
+const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function parseSafeJsonObject(raw: string): unknown {
+  let foundForbidden = false;
+  const parsed = JSON.parse(raw, (key, value) => {
+    if (FORBIDDEN_JSON_KEYS.has(key)) {
+      foundForbidden = true;
+      return undefined;
+    }
+    return value;
+  }) as unknown;
+  if (foundForbidden) {
+    throw new Error("FORBIDDEN_OBJECT_KEY");
+  }
+  return parsed;
+}
+
+/**
+ * Distinguishes upstream infrastructure/network outages from client-supplied malformed
+ * x402 payloads so crafted bad requests cannot trip the circuit breaker into HTTP 503 DoS.
+ */
+export function classifySettlementExceptionAsInfra(err: unknown): boolean {
+  if (err instanceof TimeoutError) return true;
+  const msg = errorMessage(err).toLowerCase();
+  const infraPatterns = [
+    "timed out",
+    "timeout",
+    "fetch failed",
+    "econnreset",
+    "econnrefused",
+    "enotfound",
+    "etimedout",
+    "eai_again",
+    "ehostunreach",
+    "socket hang up",
+    "und_err_",
+    "network error",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "http 502",
+    "http 503",
+    "http 504",
+    "status 502",
+    "status 503",
+    "status 504",
+    "platform_not_active",
+    "platform_transaction_not_created",
+    "busy",
+  ];
+  return infraPatterns.some((p) => msg.includes(p));
+}
+
 export interface HederaAdapter {
   readonly payToAccountId: string;
   readonly network: typeof HEDERA_TESTNET_CAIP2;
@@ -110,6 +179,7 @@ export interface HederaAdapter {
   readHonestyVaultState(): Promise<HonestyVaultSnapshot>;
   ensureHcsTopic(db: AgentDatabase): Promise<string | null>;
   publishHcsEvent(topicId: string, payload: Record<string, unknown>): Promise<HcsLogReceipt | null>;
+  fetchRecentHcsEvents?(topicId: string, limit?: number): Promise<HcsReconciledEvent[]>;
   checkHealth(): Promise<HederaHealth>;
   close(): void;
 }
@@ -221,8 +291,15 @@ export class HederaX402Service implements HederaAdapter {
 
   private decodePayload(paymentHeader: string): PaymentPayload {
     const trimmed = paymentHeader.trim();
+    if (Buffer.byteLength(trimmed, "utf8") > MAX_PAYMENT_HEADER_BYTES) {
+      throw new Error("PAYMENT_HEADER_TOO_LARGE");
+    }
     if (trimmed.startsWith("{")) {
-      return JSON.parse(trimmed) as PaymentPayload;
+      const parsed = parseSafeJsonObject(trimmed);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new Error("INVALID_PAYMENT_JSON_OBJECT");
+      }
+      return parsed as PaymentPayload;
     }
     return decodePaymentSignatureHeader(trimmed);
   }
@@ -330,7 +407,7 @@ export class HederaX402Service implements HederaAdapter {
     } catch (err) {
       return {
         ok: false,
-        infraError: err instanceof TimeoutError || true,
+        infraError: classifySettlementExceptionAsInfra(err),
         reason: `x402_settle_error: ${errorMessage(err)}`,
       };
     }
@@ -460,6 +537,57 @@ export class HederaX402Service implements HederaAdapter {
     } catch {
       return null;
     }
+  }
+
+  public async fetchRecentHcsEvents(topicId: string, limit = 100): Promise<HcsReconciledEvent[]> {
+    const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
+    return withTimeout(
+      async (signal) => {
+        const res = await fetch(
+          `${this.mirrorUrl}/api/v1/topics/${encodeURIComponent(topicId)}/messages?limit=${safeLimit}&order=desc`,
+          { signal },
+        );
+        if (!res.ok) {
+          throw new Error(`Mirror Node HCS read failed with HTTP ${res.status}`);
+        }
+        const json = (await res.json()) as {
+          messages?: Array<{
+            sequence_number: number;
+            consensus_timestamp: string;
+            message: string;
+          }>;
+        };
+        const out: HcsReconciledEvent[] = [];
+        for (const msg of json.messages ?? []) {
+          try {
+            const decoded = Buffer.from(msg.message, "base64").toString("utf8");
+            const obj = parseSafeJsonObject(decoded) as Record<string, unknown> | null;
+            if (!obj || typeof obj !== "object" || Array.isArray(obj) || typeof obj.type !== "string") {
+              continue;
+            }
+            out.push({
+              sequenceNumber: Number(msg.sequence_number),
+              consensusTimestamp: String(msg.consensus_timestamp),
+              type: obj.type,
+              windowId: typeof obj.windowId === "number" ? obj.windowId : undefined,
+              slotId: typeof obj.slotId === "number" ? obj.slotId : undefined,
+              slotLabel: typeof obj.slotLabel === "string" ? obj.slotLabel : undefined,
+              holder: typeof obj.holder === "string" ? obj.holder : undefined,
+              priceHbarTiny: typeof obj.priceHbarTiny === "number" ? obj.priceHbarTiny : undefined,
+              hederaTxId: typeof obj.hederaTxId === "string" ? obj.hederaTxId : undefined,
+              ensMintTx: typeof obj.ensMintTx === "string" ? obj.ensMintTx : undefined,
+              ensPruneTx: typeof obj.ensPruneTx === "string" ? obj.ensPruneTx : undefined,
+              ts: typeof obj.ts === "number" ? obj.ts : undefined,
+            });
+          } catch {
+            // Skip malformed non-JSON topic entries
+          }
+        }
+        return out;
+      },
+      TIMEOUTS_MS.hcsLog,
+      "Hedera Mirror HCS reconcile",
+    );
   }
 
   public async checkHealth(): Promise<HederaHealth> {

@@ -151,6 +151,8 @@ export interface AgentDependencies {
   circuitBreaker?: CircuitBreaker;
   volatility?: VolatilityEngine;
   nowSec?: () => number;
+  /** Fail closed (HTTP 503) on /v1/quote & PUT /v1/passes until bootstrap chain reconciliation succeeds. */
+  requireBootReconcile?: boolean;
 }
 
 interface QuotedInvoiceLock {
@@ -188,6 +190,7 @@ export class FeePassAgentService {
   public readonly domainSeparator: Hex;
 
   private draining = false;
+  private reconciled: boolean;
   private hcsTopicId: string | null = null;
   private readonly inFlightTransitions = new Set<Promise<unknown>>();
   // Single-flight deduplication locks prevent duplicate concurrent mints or recovery races
@@ -209,6 +212,7 @@ export class FeePassAgentService {
     const savedLastSwitch = Number(this.db.getMeta("last_fee_switch_sec") ?? "0");
     this.volatility = deps.volatility ?? new VolatilityEngine(Number.isFinite(savedLastSwitch) ? savedLastSwitch : 0);
     this.nowSec = deps.nowSec ?? (() => Math.floor(Date.now() / 1000));
+    this.reconciled = !(deps.requireBootReconcile ?? false);
     this.passSignerAddress = privateKeyToAccount(this.config.PASS_SIGNER_KEY).address;
     this.domainSeparator = computeFeePassDomainSeparator(this.config.SEPOLIA_FEEPASS_HOOK);
 
@@ -260,6 +264,10 @@ export class FeePassAgentService {
       }
     }
 
+    await this.reconcileStateFromChains().catch((err) => {
+      logJson("error", "bootstrap_reconcile_failed_fail_closed", { error: errorMessage(err) });
+    });
+
     const historical = await this.sepolia.preseedHistoricalPrices(20);
     for (const sample of historical) {
       this.volatility.pushSample(sample);
@@ -290,6 +298,111 @@ export class FeePassAgentService {
     }
   }
 
+  /**
+   * Reconciles slot reservations and historical P&L from immutable Hedera HCS topic logs
+   * and live Sepolia ENSv2 subregistry state so ephemeral container disk resets (/tmp SQLite)
+   * can NEVER re-issue an already-signed (windowId, slotId) pair and trigger equivocation slashing.
+   * Fails closed (keeps `this.reconciled = false`) if a configured chain source is unreachable.
+   */
+  public async reconcileStateFromChains(): Promise<{
+    ok: boolean;
+    hcsHydrated: number;
+    ensHydrated: number;
+  }> {
+    const now = this.nowSec();
+    const currentWindowId = this.getCurrentWindowId(now);
+    const windowStartSec = currentWindowId * WINDOW_DURATION_SEC;
+    const topicId = this.getHcsTopicId();
+
+    let hcsHydrated = 0;
+    let ensHydrated = 0;
+
+    if (topicId && this.hedera.fetchRecentHcsEvents) {
+      const events = await this.hedera.fetchRecentHcsEvents(topicId, 100);
+      const prunedKeys = new Map<string, string | null>();
+      for (const ev of events) {
+        if (ev.type === "PASS_PRUNED" && ev.windowId !== undefined && ev.slotId !== undefined) {
+          prunedKeys.set(`${ev.windowId}:${ev.slotId}`, ev.ensPruneTx ?? null);
+        }
+        // Replay estimated HCS publish cost into pnl_ledger idempotently
+        this.db.recordPnlEntry("OUT_HCS", 100_000, `hcs:seq:${ev.sequenceNumber}`, ev.ts ?? now);
+      }
+
+      for (const ev of events) {
+        if (
+          ev.type === "PASS_ISSUED" &&
+          typeof ev.windowId === "number" &&
+          typeof ev.slotId === "number" &&
+          ev.slotId >= 1 &&
+          ev.slotId <= MAX_SLOTS &&
+          typeof ev.holder === "string" &&
+          isAddress(ev.holder) &&
+          typeof ev.hederaTxId === "string" &&
+          ev.hederaTxId.length > 0
+        ) {
+          const key = `${ev.windowId}:${ev.slotId}`;
+          const pruneTx = prunedKeys.get(key) ?? null;
+          const isPruned = prunedKeys.has(key) || ev.windowId < currentWindowId;
+          const estExpiry =
+            ev.windowId === currentWindowId ? (currentWindowId + 1) * WINDOW_DURATION_SEC : (ev.ts ?? now);
+          const inserted = this.db.hydrateReconciledOrder({
+            hederaTxHash: ev.hederaTxId,
+            windowId: ev.windowId,
+            slotId: ev.slotId,
+            holder: ev.holder,
+            priceHbarTiny: typeof ev.priceHbarTiny === "number" ? ev.priceHbarTiny : 0,
+            state: isPruned ? "PRUNED" : "ISSUED",
+            ensMintTx: ev.ensMintTx ?? null,
+            ensPruneTx: pruneTx,
+            hcsSeqNum: ev.sequenceNumber,
+            sepoliaExpiry: estExpiry,
+            recordRevenue: true,
+            tsUnix: ev.ts ?? now,
+          });
+          if (inserted) hcsHydrated += 1;
+        }
+      }
+    }
+
+    if (this.sepolia.readActiveEnsSlots) {
+      const slots = await this.sepolia.readActiveEnsSlots();
+      for (const slot of slots) {
+        const isActive = slot.owner !== null && slot.expiry > now;
+        const usedInCurrentWindow = slot.expiry >= windowStartSec;
+        if (!isActive && !usedInCurrentWindow) continue;
+        // Reserve deterministic placeholder holder for already-pruned current-window tombstones
+        // so UNIQUE(window_id, holder) never blocks legitimate wallets while slotId stays locked.
+        const tombstoneHolder = getAddress(
+          `0x${slot.slotId.toString(16).padStart(40, "0")}`,
+        );
+        const inserted = this.db.hydrateReconciledOrder({
+          hederaTxHash: `reconciled:ens:${currentWindowId}:${slot.slotId}`,
+          windowId: currentWindowId,
+          slotId: slot.slotId,
+          holder: isActive && slot.owner ? slot.owner : tombstoneHolder,
+          priceHbarTiny: 0,
+          state: isActive ? "ISSUED" : "PRUNED",
+          sepoliaExpiry: slot.expiry,
+          recordRevenue: false,
+          tsUnix: now,
+        });
+        if (inserted) ensHydrated += 1;
+      }
+    }
+
+    this.reconciled = true;
+    logJson("info", "reconcile_complete", {
+      currentWindowId,
+      hcsHydrated,
+      ensHydrated,
+    });
+    return { ok: true, hcsHydrated, ensHydrated };
+  }
+
+  public isReconciled(): boolean {
+    return this.reconciled;
+  }
+
   private trackTransition<T>(promise: Promise<T>): Promise<T> {
     this.inFlightTransitions.add(promise);
     promise.finally(() => this.inFlightTransitions.delete(promise));
@@ -299,7 +412,7 @@ export class FeePassAgentService {
   public async getQuote(): Promise<
     HttpResult<QuoteResponse | { error: string; retryAfterSec: number; circuit: CircuitSnapshot }>
   > {
-    if (this.draining || this.circuitBreaker.shouldRejectRequest()) {
+    if (this.draining || !this.reconciled || this.circuitBreaker.shouldRejectRequest()) {
       const circuit = this.circuitBreaker.snapshot();
       const retryAfter = Math.max(15, circuit.retryAfterSec || 15);
       return {
@@ -308,7 +421,9 @@ export class FeePassAgentService {
         body: {
           error: this.draining
             ? "Agent is draining for shutdown"
-            : `Service unavailable: circuit breaker is ${circuit.state}`,
+            : !this.reconciled
+              ? "Agent booting: reconciling on-chain slot state (fail-closed anti-equivocation guard)"
+              : `Service unavailable: circuit breaker is ${circuit.state}`,
           retryAfterSec: retryAfter,
           circuit,
         },
@@ -413,6 +528,19 @@ export class FeePassAgentService {
         };
       }
       if (existingByNonce.state === "ISSUED" || existingByNonce.state === "PRUNED") {
+        if (!existingByNonce.ticket_json || !existingByNonce.ens_mint_tx) {
+          return {
+            status: 409,
+            body: {
+              error:
+                "RECONCILED_TICKET_UNAVAILABLE: order already settled and locked from on-chain state; refusing to re-sign to prevent equivocation",
+              hederaTxId: existingByNonce.hedera_tx_hash,
+              windowId: existingByNonce.window_id,
+              slotId: existingByNonce.slot_id,
+              state: existingByNonce.state,
+            },
+          };
+        }
         return this.formatIssuedResponse(existingByNonce, true);
       }
       if (existingByNonce.state === "PAID" || existingByNonce.state === "ENS_MINTED") {
@@ -445,6 +573,19 @@ export class FeePassAgentService {
             };
           }
           if (existingByTx.state === "ISSUED" || existingByTx.state === "PRUNED") {
+            if (!existingByTx.ticket_json || !existingByTx.ens_mint_tx) {
+              return {
+                status: 409,
+                body: {
+                  error:
+                    "RECONCILED_TICKET_UNAVAILABLE: payment already settled and locked from on-chain state; refusing to re-sign to prevent equivocation",
+                  hederaTxId: existingByTx.hedera_tx_hash,
+                  windowId: existingByTx.window_id,
+                  slotId: existingByTx.slot_id,
+                  state: existingByTx.state,
+                },
+              };
+            }
             return this.formatIssuedResponse(existingByTx, true);
           }
           if (existingByTx.state === "PAID" || existingByTx.state === "ENS_MINTED") {
@@ -454,8 +595,8 @@ export class FeePassAgentService {
       }
     }
 
-    // 3. CRITICAL SPEC §5 RULE: Check Circuit Breaker (503) STRICTLY BEFORE HTTP 402!
-    if (this.draining || this.circuitBreaker.shouldRejectRequest()) {
+    // 3. CRITICAL SPEC §5 RULE: Check Boot Reconciliation + Circuit Breaker (503) STRICTLY BEFORE HTTP 402!
+    if (this.draining || !this.reconciled || this.circuitBreaker.shouldRejectRequest()) {
       const circuit = this.circuitBreaker.snapshot();
       const retryAfter = Math.max(15, circuit.retryAfterSec || 15);
       return {
@@ -464,7 +605,9 @@ export class FeePassAgentService {
         body: {
           error: this.draining
             ? "Agent shutting down; payment not requested"
-            : `Sepolia/ENSv2 degraded (circuit ${circuit.state}); refusing before HTTP 402`,
+            : !this.reconciled
+              ? "Agent reconciling on-chain slot state; refusing before HTTP 402 to prevent equivocation"
+              : `Sepolia/ENSv2 degraded (circuit ${circuit.state}); refusing before HTTP 402`,
           retryAfterSec: retryAfter,
           circuit,
         },
@@ -906,6 +1049,11 @@ export class FeePassAgentService {
   }
 
   public async runMaintenanceTick(): Promise<void> {
+    if (!this.reconciled) {
+      await this.reconcileStateFromChains().catch((err) => {
+        logJson("warn", "maintenance_reconcile_retry_failed", { error: errorMessage(err) });
+      });
+    }
     await this.recoverPendingOutbox();
     await this.pruneExpiredSlots();
   }
@@ -1090,6 +1238,7 @@ export class FeePassAgentService {
 
     const ready =
       !this.draining &&
+      this.reconciled &&
       sqliteAlive &&
       circuit.state === "CLOSED" &&
       sepoliaHealth.ok &&
@@ -1100,6 +1249,7 @@ export class FeePassAgentService {
       headers: ready ? undefined : { "Retry-After": String(Math.max(15, circuit.retryAfterSec || 15)) },
       body: {
         ready,
+        reconciled: this.reconciled,
         draining: this.draining,
         sqlite: sqliteAlive,
         circuit,

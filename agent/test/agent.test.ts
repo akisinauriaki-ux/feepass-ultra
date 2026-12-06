@@ -29,11 +29,11 @@ import {
   verifyPassTicketSignature,
   type PassTicket,
 } from "../src/eip712.js";
-import type { HederaAdapter } from "../src/hederaX402.js";
+import { classifySettlementExceptionAsInfra, type HederaAdapter } from "../src/hederaX402.js";
 import type { SepoliaAdapter } from "../src/sepolia.js";
-import { createAgentHttpServer } from "../src/server.js";
+import { createAgentHttpServer, extractTrustedClientIp } from "../src/server.js";
 import { FeePassAgentService } from "../src/service.js";
-import { redactSecrets, sleep } from "../src/utils.js";
+import { TimeoutError, redactSecrets, sleep } from "../src/utils.js";
 import {
   CALM_SLOT_PRICES_USD,
   SURGE_SLOT_PRICES_USD,
@@ -54,6 +54,7 @@ function makeTestConfig(signerKey: Hex, overrides: Partial<AgentConfig> = {}): A
     PUBLIC_BASE_URL: undefined,
     SQLITE_PATH: ":memory:",
     SEPOLIA_RPC_URL: "http://127.0.0.1:8545",
+    SEPOLIA_RPC_FALLBACK_URL: undefined,
     SEPOLIA_DEPLOYER_KEY: dummyKey,
     ENS_OPERATOR_KEY: dummyKey,
     PASS_SIGNER_KEY: signerKey,
@@ -75,6 +76,7 @@ function makeTestConfig(signerKey: Hex, overrides: Partial<AgentConfig> = {}): A
     PRUNE_POLL_INTERVAL_MS: 15_000,
     RATE_LIMIT_PASS_PER_MIN: 100,
     RATE_LIMIT_CHEAT_PER_MIN: 5,
+    TRUST_PROXY_HOPS: 1,
     ENABLE_BACKGROUND_LOOPS: false,
     ...overrides,
   };
@@ -606,4 +608,174 @@ test("redactSecrets strips RPC tokens, query keys, bearer tokens, and private ke
   assert.ok(!clean.includes("tok_999"));
   assert.ok(!clean.includes("a".repeat(64)));
   assert.equal(slotLabelForId(4), "vip-4");
+});
+
+test("P0 anti-self-slash: boot reconciliation fails closed (503) and preserves HCS + Sepolia slots after DB reset", async () => {
+  const signerKey = generatePrivateKey();
+  const config = makeTestConfig(signerKey);
+  const db = new AgentDatabase(":memory:");
+  const fixedNow = 1_796_400_120; // window 2994000 (starts at 1_796_400_000)
+  const windowId = Math.floor(fixedNow / 600);
+  const stubs = makeStubAdapters();
+
+  let failHcsRead = true;
+  stubs.hedera.fetchRecentHcsEvents = async () => {
+    if (failHcsRead) throw new Error("Mirror Node temporarily down");
+    return [
+      {
+        sequenceNumber: 12,
+        consensusTimestamp: "1796400010.000000001",
+        type: "PASS_ISSUED",
+        windowId,
+        slotId: 1,
+        slotLabel: "vip-1",
+        holder: "0x1111111111111111111111111111111111111111",
+        priceHbarTiny: 100_000_000,
+        hederaTxId: "0.0.11718267@1796400010.000000001",
+        ensMintTx: `0x${"11".repeat(32)}`,
+        ts: fixedNow - 100,
+      },
+    ];
+  };
+  stubs.sepolia.readActiveEnsSlots = async () => [
+    // Slot 2 active on-chain without HCS message yet
+    {
+      slotId: 2,
+      slotLabel: "vip-2",
+      owner: "0x2222222222222222222222222222222222222222",
+      expiry: fixedNow + 400,
+    },
+    // Slot 3 minted & pruned inside the current window (must still stay locked!)
+    {
+      slotId: 3,
+      slotLabel: "vip-3",
+      owner: null,
+      expiry: windowId * 600 + 30,
+    },
+    // Slot 4 pruned in an EARLIER window (safe to re-issue in current window)
+    {
+      slotId: 4,
+      slotLabel: "vip-4",
+      owner: null,
+      expiry: windowId * 600 - 10,
+    },
+  ];
+
+  const service = new FeePassAgentService({
+    config,
+    db,
+    sepolia: stubs.sepolia,
+    hedera: stubs.hedera,
+    nowSec: () => fixedNow,
+    requireBootReconcile: true,
+  });
+
+  try {
+    // Before reconciliation succeeds, quote / pass / readyz MUST fail closed with 503
+    assert.equal(service.isReconciled(), false);
+    assert.equal((await service.getQuote()).status, 503);
+    assert.equal((await service.getReadyz()).status, 503);
+    const blockedPut = await service.handlePutPass({
+      clientNonce: "boot-blocked-001",
+      holderRaw: "0x3333333333333333333333333333333333333333",
+      resourceUrl: "http://127.0.0.1/v1/passes/boot-blocked-001",
+    });
+    assert.equal(blockedPut.status, 503);
+
+    // Failed HCS read during bootstrap keeps agent fail-closed
+    await service.bootstrap();
+    assert.equal(service.isReconciled(), false);
+
+    // Once Mirror Node recovers, maintenance tick reconciles HCS + Sepolia slots
+    failHcsRead = false;
+    await service.runMaintenanceTick();
+    assert.equal(service.isReconciled(), true);
+
+    const quoteRes = await service.getQuote();
+    assert.equal(quoteRes.status, 200);
+    const quote = quoteRes.body as { nextSlotId: number; availableSlots: number };
+    assert.equal(quote.nextSlotId, 4, "Slots 1 (HCS), 2 (active ENS), and 3 (pruned same-window) must stay locked");
+    assert.equal(quote.availableSlots, 7);
+
+    // Historical revenue recovered from HCS into /v1/ledger
+    const ledgerRes = await service.getLedger();
+    assert.equal(ledgerRes.body.totalInTinybar, 100_000_000);
+
+    // Replaying reconciled hederaTxId returns 409 instead of 500 or re-signing a conflicting ticket!
+    const replayRes = await service.handlePutPass({
+      clientNonce: "new-nonce-replay",
+      holderRaw: "0x1111111111111111111111111111111111111111",
+      paymentSignatureHeader: "tx:0.0.11718267@1796400010.000000001",
+      resourceUrl: "http://127.0.0.1/v1/passes/new-nonce-replay",
+    });
+    assert.equal(replayRes.status, 409);
+  } finally {
+    await service.gracefulShutdown();
+  }
+});
+
+test("P1 classifySettlementExceptionAsInfra distinguishes infra outages from malformed client payloads", () => {
+  assert.equal(classifySettlementExceptionAsInfra(new TimeoutError("Hedera x402 timed out")), true);
+  assert.equal(classifySettlementExceptionAsInfra(new Error("fetch failed: ECONNRESET")), true);
+  assert.equal(classifySettlementExceptionAsInfra(new Error("Upstream returned HTTP 503")), true);
+  assert.equal(classifySettlementExceptionAsInfra(new Error("PLATFORM_NOT_ACTIVE")), true);
+
+  assert.equal(classifySettlementExceptionAsInfra(new Error("invalid wire type 7 at offset 3")), false);
+  assert.equal(classifySettlementExceptionAsInfra(new SyntaxError("Unexpected token } in JSON")), false);
+  assert.equal(classifySettlementExceptionAsInfra(new Error("INVALID_SIGNATURE")), false);
+  assert.equal(classifySettlementExceptionAsInfra(new Error("INSUFFICIENT_PAYER_BALANCE")), false);
+});
+
+test("P1 extractTrustedClientIp blocks leftmost X-Forwarded-For spoofing & emits rate-limit + HSTS headers", async () => {
+  const fakeReq = (xff?: string, remote = "10.0.0.5") =>
+    ({
+      headers: xff ? { "x-forwarded-for": xff } : {},
+      socket: { remoteAddress: remote },
+    }) as unknown as import("node:http").IncomingMessage;
+
+  // Attacker injects spoofed leftmost IPs; Render appends real client IP 203.0.113.42
+  assert.equal(extractTrustedClientIp(fakeReq("1.1.1.1, 8.8.8.8, 203.0.113.42"), 1), "203.0.113.42");
+  assert.equal(extractTrustedClientIp(fakeReq("1.1.1.1, 203.0.113.42, 10.1.0.2"), 2), "203.0.113.42");
+  assert.equal(extractTrustedClientIp(fakeReq("1.1.1.1, 203.0.113.42"), 0), "10.0.0.5");
+
+  const signerKey = generatePrivateKey();
+  const config = makeTestConfig(signerKey, { RATE_LIMIT_CHEAT_PER_MIN: 2 });
+  const db = new AgentDatabase(":memory:");
+  const stubs = makeStubAdapters();
+  const service = new FeePassAgentService({ config, db, sepolia: stubs.sepolia, hedera: stubs.hedera });
+  const server = createAgentHttpServer(service, { rateLimitCheatPerMin: 2, trustProxyHops: 1 });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+
+  try {
+    // Rotating spoofed leftmost IP while proxy-appended rightmost IP stays identical MUST hit 429 on 3rd call
+    const r1 = await fetch(`http://127.0.0.1:${port}/v1/demo/simulate-cheat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.1, 203.0.113.99" },
+      body: "{}",
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("x-ratelimit-limit"), "2");
+    assert.equal(r1.headers.get("x-ratelimit-remaining"), "1");
+    assert.ok(r1.headers.get("strict-transport-security")?.includes("max-age=31536000"));
+    assert.equal(r1.headers.get("cache-control"), "no-store");
+
+    const r2 = await fetch(`http://127.0.0.1:${port}/v1/demo/simulate-cheat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.2, 203.0.113.99" },
+      body: "{}",
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get("x-ratelimit-remaining"), "0");
+
+    const r3 = await fetch(`http://127.0.0.1:${port}/v1/demo/simulate-cheat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.3, 203.0.113.99" },
+      body: "{}",
+    });
+    assert.equal(r3.status, 429);
+  } finally {
+    await service.gracefulShutdown();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

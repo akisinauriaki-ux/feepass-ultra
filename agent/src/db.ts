@@ -329,6 +329,79 @@ export class AgentDatabase {
     return this.getOrderByHederaTx(hederaTxHash)!;
   }
 
+  /**
+   * Idempotently hydrates a slot reservation discovered from immutable HCS logs or live
+   * Sepolia ENSv2 state after an ephemeral container disk reset. Never overwrites existing
+   * local rows and never stores fabricated tickets (prevents mid-window double-sign slashing).
+   */
+  public hydrateReconciledOrder(params: {
+    hederaTxHash: string;
+    windowId: number;
+    slotId: number;
+    holder: string;
+    priceHbarTiny: number;
+    state: "ISSUED" | "PRUNED";
+    ensMintTx?: string | null;
+    ensPruneTx?: string | null;
+    hcsSeqNum?: number | null;
+    sepoliaExpiry: number;
+    recordRevenue?: boolean;
+    tsUnix: number;
+  }): boolean {
+    if (params.slotId < 1 || params.slotId > MAX_SLOTS) return false;
+    const checksummedHolder = getAddress(params.holder);
+    const slotLabel = slotLabelForId(params.slotId);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const info = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO pass_orders (
+            hedera_tx_hash, client_nonce, window_id, slot_id, slot_label, holder,
+            price_hbar_tiny, state, ticket_json, ens_mint_tx, ens_prune_tx,
+            hcs_seq_num, sepolia_expiry, created_mono_ns
+          ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, '0')`,
+        )
+        .run(
+          params.hederaTxHash,
+          params.windowId,
+          params.slotId,
+          slotLabel,
+          checksummedHolder,
+          Math.max(0, Math.round(params.priceHbarTiny)),
+          params.state,
+          params.ensMintTx ?? null,
+          params.ensPruneTx ?? null,
+          params.hcsSeqNum ?? null,
+          params.sepoliaExpiry,
+        );
+
+      if (params.state === "PRUNED") {
+        this.db
+          .prepare(
+            `UPDATE pass_orders
+             SET state = 'PRUNED', ens_prune_tx = COALESCE(?, ens_prune_tx)
+             WHERE window_id = ? AND slot_id = ? AND state = 'ISSUED'`,
+          )
+          .run(params.ensPruneTx ?? null, params.windowId, params.slotId);
+      }
+
+      if (params.recordRevenue && params.priceHbarTiny > 0) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO pnl_ledger (direction, amount_tinybar, tx_ref, ts_unix)
+             VALUES ('IN_X402', ?, ?, ?)`,
+          )
+          .run(Math.round(params.priceHbarTiny), `in:${params.hederaTxHash}`, params.tsUnix);
+      }
+
+      this.db.exec("COMMIT");
+      return Number(info.changes ?? 0) > 0;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
   public getRecoverableOrders(): PassOrderRow[] {
     return this.db
       .prepare("SELECT * FROM pass_orders WHERE state IN ('PAID', 'ENS_MINTED') ORDER BY sepolia_expiry ASC")
