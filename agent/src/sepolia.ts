@@ -73,10 +73,19 @@ const GAS_SAFETY_DENOMINATOR = 100n;
  *    [go_relayer_viem_wagmi-p3-001 | p.43] [go_relayer_viem_wagmi-p4-005 | p.109].
  * 3. Replace-By-Fee onReplaced receipt lifecycle tracking [go_relayer_viem_wagmi-p4-006 | p.111].
  */
+const DEFAULT_SEPOLIA_BACKUP_RPCS = [
+  "https://sepolia.gateway.tenderly.co",
+  "https://rpc.sepolia.ethpandaops.io",
+  "https://eth-sepolia.api.onfinality.io/public",
+  "https://ethereum-sepolia-rpc.publicnode.com",
+] as const;
+
 export class SepoliaClient implements SepoliaAdapter {
-  private readonly publicClient: PublicClient;
-  private readonly ensWalletClient: WalletClient;
-  private readonly deployerWalletClient: WalletClient;
+  private publicClient: PublicClient;
+  private ensWalletClient: WalletClient;
+  private deployerWalletClient: WalletClient;
+  private readonly rpcCandidates: string[];
+  private activeRpcIndex = 0;
   private readonly ensAccount: PrivateKeyAccount;
   private readonly deployerAccount: PrivateKeyAccount;
   private readonly hookAddress: Address;
@@ -104,31 +113,61 @@ export class SepoliaClient implements SepoliaAdapter {
 
     const isLocalRpc =
       config.SEPOLIA_RPC_URL.includes("127.0.0.1") || config.SEPOLIA_RPC_URL.includes("localhost");
-    const fallbackUrl =
-      config.SEPOLIA_RPC_FALLBACK_URL ??
-      (!isLocalRpc && !config.SEPOLIA_RPC_URL.includes("publicnode.com")
-        ? "https://ethereum-sepolia-rpc.publicnode.com"
-        : undefined);
+    const uniqueRpcs: string[] = [config.SEPOLIA_RPC_URL];
+    if (config.SEPOLIA_RPC_FALLBACK_URL && !uniqueRpcs.includes(config.SEPOLIA_RPC_FALLBACK_URL)) {
+      uniqueRpcs.push(config.SEPOLIA_RPC_FALLBACK_URL);
+    }
+    if (!isLocalRpc) {
+      for (const backup of DEFAULT_SEPOLIA_BACKUP_RPCS) {
+        if (!uniqueRpcs.includes(backup)) uniqueRpcs.push(backup);
+      }
+    }
+    this.rpcCandidates = uniqueRpcs;
+
+    const { publicClient, ensWalletClient, deployerWalletClient } = this.buildClients(uniqueRpcs);
+    this.publicClient = publicClient;
+    this.ensWalletClient = ensWalletClient;
+    this.deployerWalletClient = deployerWalletClient;
+  }
+
+  private buildClients(urls: string[]): {
+    publicClient: PublicClient;
+    ensWalletClient: WalletClient;
+    deployerWalletClient: WalletClient;
+  } {
     // Multi-RPC fallback transport for read/write resilience [go_relayer_viem_wagmi-p2-007 | p.28]
-    const transport = fallbackUrl
-      ? fallback(
-          [
-            http(config.SEPOLIA_RPC_URL, { retryCount: 0 }),
-            http(fallbackUrl, { retryCount: 0 }),
-          ],
-          { rank: true },
-        )
-      : http(config.SEPOLIA_RPC_URL, { retryCount: 0 });
-    this.publicClient = createPublicClient({ chain: sepolia, transport });
-    this.ensWalletClient = createWalletClient({
-      account: this.ensAccount,
-      chain: sepolia,
-      transport,
-    });
-    this.deployerWalletClient = createWalletClient({
-      account: this.deployerAccount,
-      chain: sepolia,
-      transport,
+    const transport =
+      urls.length > 1
+        ? fallback(
+            urls.map((u) => http(u, { retryCount: 0, timeout: TIMEOUTS_MS.sepoliaRead })),
+            { rank: false },
+          )
+        : http(urls[0]!, { retryCount: 0 });
+    return {
+      publicClient: createPublicClient({ chain: sepolia, transport }),
+      ensWalletClient: createWalletClient({ account: this.ensAccount, chain: sepolia, transport }),
+      deployerWalletClient: createWalletClient({ account: this.deployerAccount, chain: sepolia, transport }),
+    };
+  }
+
+  /**
+   * Rotates the primary RPC if a stale public load-balancer edge node returns HTTP 200 empty `0x`
+   * (which JSON-RPC transport-level fallback does not treat as a network error).
+   */
+  private rotateRpcOnEmptyData(reason: string): void {
+    if (this.rpcCandidates.length <= 1) return;
+    this.activeRpcIndex = (this.activeRpcIndex + 1) % this.rpcCandidates.length;
+    const rotated = [
+      ...this.rpcCandidates.slice(this.activeRpcIndex),
+      ...this.rpcCandidates.slice(0, this.activeRpcIndex),
+    ];
+    const clients = this.buildClients(rotated);
+    this.publicClient = clients.publicClient;
+    this.ensWalletClient = clients.ensWalletClient;
+    this.deployerWalletClient = clients.deployerWalletClient;
+    logJson("warn", "sepolia_rpc_rotated", {
+      activeIndex: this.activeRpcIndex,
+      reason,
     });
   }
 
@@ -404,86 +443,105 @@ export class SepoliaClient implements SepoliaAdapter {
 
   public async readActiveEnsSlots(): Promise<OnChainSlotState[]> {
     const zero = "0x0000000000000000000000000000000000000000";
-    return withTimeout(
-      async () => {
-        const calls = Array.from({ length: MAX_SLOTS }, (_, i) => {
-          const id = BigInt(keccak256(toBytes(`vip-${i + 1}`)));
-          return [
-            {
-              address: this.subregistryAddress,
-              abi: FEE_PASS_SUBREGISTRY_ABI,
-              functionName: "getOwner" as const,
-              args: [id],
-            },
-            {
-              address: this.subregistryAddress,
-              abi: FEE_PASS_SUBREGISTRY_ABI,
-              functionName: "getExpiry" as const,
-              args: [id],
-            },
-          ];
-        }).flat();
-        const results = await this.publicClient.multicall({
-          allowFailure: false,
-          contracts: calls,
-        });
-        const out: OnChainSlotState[] = [];
-        for (let i = 0; i < MAX_SLOTS; i += 1) {
-          const ownerRaw = results[i * 2] as Address;
-          const expiryRaw = results[i * 2 + 1] as bigint;
-          out.push({
-            slotId: i + 1,
-            slotLabel: `vip-${i + 1}`,
-            owner: ownerRaw.toLowerCase() === zero ? null : getAddress(ownerRaw),
-            expiry: Number(expiryRaw),
-          });
-        }
-        return out;
-      },
-      TIMEOUTS_MS.sepoliaRead,
-      "Sepolia readActiveEnsSlots",
-    );
+    const attempts = Math.min(3, Math.max(1, this.rpcCandidates.length));
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        return await withTimeout(
+          async () => {
+            const calls = Array.from({ length: MAX_SLOTS }, (_, i) => {
+              const id = BigInt(keccak256(toBytes(`vip-${i + 1}`)));
+              return [
+                {
+                  address: this.subregistryAddress,
+                  abi: FEE_PASS_SUBREGISTRY_ABI,
+                  functionName: "getOwner" as const,
+                  args: [id],
+                },
+                {
+                  address: this.subregistryAddress,
+                  abi: FEE_PASS_SUBREGISTRY_ABI,
+                  functionName: "getExpiry" as const,
+                  args: [id],
+                },
+              ];
+            }).flat();
+            const results = await this.publicClient.multicall({
+              allowFailure: false,
+              contracts: calls,
+            });
+            const out: OnChainSlotState[] = [];
+            for (let i = 0; i < MAX_SLOTS; i += 1) {
+              const ownerRaw = results[i * 2] as Address;
+              const expiryRaw = results[i * 2 + 1] as bigint;
+              out.push({
+                slotId: i + 1,
+                slotLabel: `vip-${i + 1}`,
+                owner: ownerRaw.toLowerCase() === zero ? null : getAddress(ownerRaw),
+                expiry: Number(expiryRaw),
+              });
+            }
+            return out;
+          },
+          TIMEOUTS_MS.sepoliaRead,
+          "Sepolia readActiveEnsSlots",
+        );
+      } catch (err) {
+        lastErr = err;
+        this.rotateRpcOnEmptyData(`readActiveEnsSlots: ${errorMessage(err).slice(0, 80)}`);
+      }
+    }
+    throw lastErr;
   }
 
   public async checkHealth(): Promise<SepoliaHealth> {
-    try {
-      return await withTimeout(
-        async () => {
-          const [blockNumber, hookCode, subCode, domainSep] = await Promise.all([
-            this.publicClient.getBlockNumber(),
-            this.publicClient.getCode({ address: this.hookAddress }),
-            this.publicClient.getCode({ address: this.subregistryAddress }),
-            this.publicClient.readContract({
-              address: this.hookAddress,
-              abi: FEE_PASS_HOOK_ABI,
-              functionName: "DOMAIN_SEPARATOR",
-            }),
-          ]);
-          const hookCodePresent = Boolean(hookCode && hookCode !== "0x");
-          const subregistryCodePresent = Boolean(subCode && subCode !== "0x");
-          const domainSeparatorMatch =
-            domainSep.toLowerCase() === EXPECTED_DOMAIN_SEPARATOR.toLowerCase();
-          return {
-            ok: hookCodePresent && subregistryCodePresent && domainSeparatorMatch,
-            blockNumber: blockNumber.toString(),
-            hookCodePresent,
-            subregistryCodePresent,
-            domainSeparatorMatch,
-            error: null,
-          };
-        },
-        TIMEOUTS_MS.sepoliaRead,
-        "Sepolia checkHealth",
-      );
-    } catch (err) {
-      return {
-        ok: false,
-        blockNumber: null,
-        hookCodePresent: false,
-        subregistryCodePresent: false,
-        domainSeparatorMatch: false,
-        error: errorMessage(err),
-      };
+    const attempts = Math.min(3, Math.max(1, this.rpcCandidates.length));
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        const res = await withTimeout(
+          async () => {
+            const [blockNumber, hookCode, subCode, domainSep] = await Promise.all([
+              this.publicClient.getBlockNumber(),
+              this.publicClient.getCode({ address: this.hookAddress }),
+              this.publicClient.getCode({ address: this.subregistryAddress }),
+              this.publicClient.readContract({
+                address: this.hookAddress,
+                abi: FEE_PASS_HOOK_ABI,
+                functionName: "DOMAIN_SEPARATOR",
+              }),
+            ]);
+            const hookCodePresent = Boolean(hookCode && hookCode !== "0x");
+            const subregistryCodePresent = Boolean(subCode && subCode !== "0x");
+            const domainSeparatorMatch =
+              domainSep.toLowerCase() === EXPECTED_DOMAIN_SEPARATOR.toLowerCase();
+            return {
+              ok: hookCodePresent && subregistryCodePresent && domainSeparatorMatch,
+              blockNumber: blockNumber.toString(),
+              hookCodePresent,
+              subregistryCodePresent,
+              domainSeparatorMatch,
+              error: null,
+            };
+          },
+          TIMEOUTS_MS.sepoliaRead,
+          "Sepolia checkHealth",
+        );
+        if (res.ok) return res;
+        this.rotateRpcOnEmptyData("checkHealth_missing_code_or_domain");
+        lastErr = new Error("Sepolia node returned incomplete hook state");
+      } catch (err) {
+        lastErr = err;
+        this.rotateRpcOnEmptyData(`checkHealth: ${errorMessage(err).slice(0, 80)}`);
+      }
     }
+    return {
+      ok: false,
+      blockNumber: null,
+      hookCodePresent: false,
+      subregistryCodePresent: false,
+      domainSeparatorMatch: false,
+      error: errorMessage(lastErr),
+    };
   }
 }
