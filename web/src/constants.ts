@@ -4,6 +4,10 @@ export const CONTRACTS = {
   sepoliaChainId: 11155111,
   hederaChainId: 296,
   sepoliaRpcUrl: "https://ethereum-sepolia-rpc.publicnode.com",
+  sepoliaFallbackRpcUrls: [
+    "https://1rpc.io/sepolia",
+    "https://sepolia.drpc.org",
+  ] as readonly string[],
   hederaRpcUrl: "https://testnet.hashio.io/api",
   hederaMirrorUrl: "https://testnet.mirrornode.hedera.com",
 

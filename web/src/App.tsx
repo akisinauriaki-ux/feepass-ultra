@@ -33,7 +33,7 @@ import {
   fetchAgentSnapshot,
   fetchDirectOnChainSnapshot,
   normalizeAgentUrl,
-  resolveInitialAgentUrl,
+  resolveInitialAgentUrlState,
 } from "./lib/clients";
 import { ScarcityBar } from "./components/ScarcityBar";
 import { SwapProofCard } from "./components/SwapProofCard";
@@ -42,8 +42,12 @@ import { ProofBar } from "./components/ProofBar";
 const POLL_INTERVAL_MS = 12_000;
 
 export function App() {
-  const [agentUrl, setAgentUrl] = useState<string>(() => resolveInitialAgentUrl());
-  const [agentDraft, setAgentDraft] = useState<string>(() => resolveInitialAgentUrl());
+  const [initialAgent] = useState(() => resolveInitialAgentUrlState());
+  const [agentUrl, setAgentUrl] = useState<string>(initialAgent.url);
+  const [agentDraft, setAgentDraft] = useState<string>(initialAgent.url);
+  const [untrustedQueryAgent, setUntrustedQueryAgent] = useState<boolean>(
+    initialAgent.fromQueryParam,
+  );
   const [showSettings, setShowSettings] = useState(false);
 
   const [quote, setQuote] = useState<QuoteResponse | null>(null);
@@ -125,6 +129,7 @@ export function App() {
     const clean = normalizeAgentUrl(agentDraft);
     setAgentUrl(clean);
     setAgentDraft(clean);
+    setUntrustedQueryAgent(false);
     try {
       if (clean) {
         window.localStorage.setItem("feepass_agent_url", clean);
@@ -352,6 +357,42 @@ export function App() {
             </div>
           )}
         </header>
+
+        {untrustedQueryAgent && agentUrl && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+            <span>
+              Custom agent URL from link (<code className="font-mono text-amber-100">{agentUrl}</code>) — not saved.
+              Wallet target &amp; x402 <code className="font-mono">payTo</code> remain pinned to canonical FeePass contracts.
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    window.localStorage.setItem("feepass_agent_url", agentUrl);
+                  } catch {
+                    // ignore storage errors
+                  }
+                  setUntrustedQueryAgent(false);
+                }}
+                className="rounded border border-amber-400/50 bg-amber-400/20 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-400/30 cursor-pointer"
+              >
+                Trust &amp; Save
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAgentUrl("");
+                  setAgentDraft("");
+                  setUntrustedQueryAgent(false);
+                }}
+                className="rounded border border-slate-600 px-2 py-0.5 text-[10px] text-slate-200 hover:bg-slate-800 cursor-pointer"
+              >
+                Use Direct RPC
+              </button>
+            </div>
+          </div>
+        )}
 
         {walletError && (
           <div className="flex items-center justify-between rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">

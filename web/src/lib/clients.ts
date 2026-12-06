@@ -2,8 +2,10 @@ import {
   createPublicClient,
   createWalletClient,
   custom,
+  decodeFunctionData,
   defineChain,
   encodeFunctionData,
+  fallback,
   getAddress,
   hashDomain,
   hashTypedData,
@@ -58,9 +60,18 @@ export const hederaTestnet = defineChain({
   testnet: true,
 });
 
+// Multi-RPC ranked fallback transport prevents single public RPC outage [go_relayer_viem_wagmi-p2-007 | p.28]
 export const sepoliaClient = createPublicClient({
   chain: sepolia,
-  transport: http(CONTRACTS.sepoliaRpcUrl, { timeout: 10_000, retryCount: 1 }),
+  transport: fallback(
+    [
+      http(CONTRACTS.sepoliaRpcUrl, { timeout: 10_000, retryCount: 1 }),
+      ...CONTRACTS.sepoliaFallbackRpcUrls.map((url) =>
+        http(url, { timeout: 10_000, retryCount: 0 }),
+      ),
+    ],
+    { rank: true },
+  ),
 });
 
 export const hederaClient = createPublicClient({
@@ -80,45 +91,124 @@ declare global {
   }
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+}
+
+/**
+ * Validates and normalizes an agent endpoint URL.
+ * Requires HTTPS for all remote hosts; plaintext HTTP is allowed strictly for local loopback.
+ */
 export function normalizeAgentUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
   if (!trimmed) return "";
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
-    return parsed.origin + (parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, ""));
+    if (parsed.username || parsed.password) return "";
+    if (parsed.protocol === "https:") {
+      return parsed.origin + (parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, ""));
+    }
+    if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) {
+      return parsed.origin + (parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, ""));
+    }
+    return "";
   } catch {
     return "";
   }
 }
 
-export function resolveInitialAgentUrl(): string {
+export function getDefaultBuildAgentUrl(): string {
+  const fromEnv = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_AGENT_URL;
+  return fromEnv ? normalizeAgentUrl(fromEnv) : "";
+}
+
+/**
+ * Resolves initial agent URL WITHOUT silently persisting untrusted `?agent=` query strings
+ * into localStorage (blocks persistent endpoint poisoning via shared phishing links).
+ */
+export function resolveInitialAgentUrlState(): { url: string; fromQueryParam: boolean } {
+  const defaultEnvUrl = getDefaultBuildAgentUrl();
   if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
     const fromQuery = params.get("agent");
     if (fromQuery !== null) {
       const normalized = normalizeAgentUrl(fromQuery);
       if (normalized) {
-        try {
-          window.localStorage.setItem("feepass_agent_url", normalized);
-        } catch {
-          // ignore storage quota errors
-        }
-        return normalized;
+        return {
+          url: normalized,
+          fromQueryParam: normalized !== defaultEnvUrl,
+        };
       }
     }
     try {
       const saved = window.localStorage.getItem("feepass_agent_url");
       if (saved) {
         const normalized = normalizeAgentUrl(saved);
-        if (normalized) return normalized;
+        if (normalized) return { url: normalized, fromQueryParam: false };
       }
     } catch {
       // ignore storage errors
     }
   }
-  const fromEnv = import.meta.env.VITE_AGENT_URL as string | undefined;
-  return fromEnv ? normalizeAgentUrl(fromEnv) : "";
+  return { url: defaultEnvUrl, fromQueryParam: false };
+}
+
+export function resolveInitialAgentUrl(): string {
+  return resolveInitialAgentUrlState().url;
+}
+
+/**
+ * Verifies a server- or browser-returned equivocation slash proof before displaying or
+ * submitting to MetaMask/Rabby. Pins target vault, chainId, ABI selector, poolId, slot/window
+ * collision, and canonical cross-chain EIP-712 DOMAIN_SEPARATOR.
+ */
+export function validateSlashProof(proof: SimulateCheatProofResult): void {
+  if (proof.hederaChainId !== CONTRACTS.hederaChainId) {
+    throw new Error(`Security check failed: unexpected slash chainId ${String(proof.hederaChainId)}`);
+  }
+  if (getAddress(proof.vaultAddress) !== getAddress(CONTRACTS.hederaHonestyVault)) {
+    throw new Error(
+      `Security check failed: vaultAddress ${proof.vaultAddress} does not match pinned HonestyBondVault ${CONTRACTS.hederaHonestyVault}`,
+    );
+  }
+  if (proof.functionName !== "slashEquivocation") {
+    throw new Error(`Security check failed: unsupported slash function ${proof.functionName}`);
+  }
+  const expectedDomain = CONTRACTS.expectedDomainSeparator.toLowerCase();
+  if (
+    proof.ticketA?.domainSeparator?.toLowerCase() !== expectedDomain ||
+    proof.ticketB?.domainSeparator?.toLowerCase() !== expectedDomain
+  ) {
+    throw new Error("Security check failed: proof DOMAIN_SEPARATOR does not match canonical FeePassHook");
+  }
+
+  let decoded: { functionName: string; args?: readonly unknown[] };
+  try {
+    decoded = decodeFunctionData({
+      abi: HONESTY_BOND_VAULT_ABI,
+      data: proof.calldata,
+    });
+  } catch {
+    throw new Error("Security check failed: calldata is not a valid HonestyBondVault invocation");
+  }
+  if (decoded.functionName !== "slashEquivocation" || !decoded.args || decoded.args.length !== 4) {
+    throw new Error(`Security check failed: unexpected calldata selector for ${decoded.functionName}`);
+  }
+
+  const tA = decoded.args[0] as { poolId: Hex; windowId: bigint; slotId: number; holder: Address };
+  const tB = decoded.args[2] as { poolId: Hex; windowId: bigint; slotId: number; holder: Address };
+  if (
+    tA.poolId.toLowerCase() !== CONTRACTS.sepoliaPoolId.toLowerCase() ||
+    tB.poolId.toLowerCase() !== CONTRACTS.sepoliaPoolId.toLowerCase()
+  ) {
+    throw new Error("Security check failed: decoded slash calldata poolId mismatch");
+  }
+  if (tA.windowId !== tB.windowId || Number(tA.slotId) !== Number(tB.slotId)) {
+    throw new Error("Security check failed: decoded slash tickets do not collide on (windowId, slotId)");
+  }
+  if (proof.ticketA.digest.toLowerCase() === proof.ticketB.digest.toLowerCase()) {
+    throw new Error("Security check failed: ticketA and ticketB digests must be distinct");
+  }
 }
 
 async function fetchJsonWithTimeout<T>(
@@ -212,6 +302,20 @@ export async function putAgentPass(params: {
   }
   if (res.status === 402) {
     const body = (res.data ?? {}) as PaymentRequired402Body;
+    if (body.payTo && body.payTo !== CONTRACTS.hederaAgentAccountId) {
+      return {
+        kind: "ERROR",
+        status: 402,
+        message: `Security check failed: 402 invoice payTo (${body.payTo}) does not match pinned FeePass agent account (${CONTRACTS.hederaAgentAccountId})`,
+      };
+    }
+    if (body.network && body.network !== "hedera:testnet") {
+      return {
+        kind: "ERROR",
+        status: 402,
+        message: `Security check failed: unexpected x402 network (${body.network})`,
+      };
+    }
     return {
       kind: "PAYMENT_REQUIRED",
       status: 402,
@@ -260,7 +364,12 @@ export async function requestAgentSimulateCheat(params: {
     const err = (res.data as { error?: string })?.error ?? `HTTP ${res.status}`;
     throw new Error(err);
   }
-  return { ...(res.data as SimulateCheatProofResult), source: "AGENT" };
+  const proof: SimulateCheatProofResult = {
+    ...(res.data as SimulateCheatProofResult),
+    source: "AGENT",
+  };
+  validateSlashProof(proof);
+  return proof;
 }
 
 /**
@@ -768,6 +877,8 @@ export async function ensureHederaTestnetChain(): Promise<void> {
 }
 
 export async function sendHederaSlashTransaction(proof: SimulateCheatProofResult): Promise<Hex> {
+  // Always validate proof and pin transaction target to canonical HonestyBondVault
+  validateSlashProof(proof);
   if (!window.ethereum) {
     throw new Error("No EVM wallet detected. Connect MetaMask/Rabby to submit on Hedera Testnet (296).");
   }
@@ -780,7 +891,7 @@ export async function sendHederaSlashTransaction(proof: SimulateCheatProofResult
   });
   return walletClient.sendTransaction({
     account: address,
-    to: proof.vaultAddress,
+    to: CONTRACTS.hederaHonestyVault,
     data: proof.calldata,
     chain: hederaTestnet,
   });
