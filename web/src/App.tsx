@@ -290,8 +290,8 @@ export function App() {
   return (
     <div className="bg-grid-subtle min-h-dvh w-full px-3 py-3 sm:px-5 sm:py-4">
       <div className="mx-auto flex max-w-6xl flex-col gap-3">
-        {/* Compact Single-Row Header */}
-        <header className="relative flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-[#0b101c]/90 px-4 py-2.5 backdrop-blur">
+        {/* Compact Single-Row Header (z-50 so dropdown popover always paints above <main> despite backdrop-blur) */}
+        <header className="relative z-50 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-[#0b101c] px-4 py-2.5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-500/15 font-mono text-sm font-black text-emerald-300">
               FP
@@ -397,7 +397,7 @@ export function App() {
               id="agent-settings-popover"
               role="dialog"
               aria-label="Configure live x402 agent endpoint"
-              className="absolute right-3 top-14 z-30 w-full max-w-md rounded-xl border border-slate-700 bg-slate-950 p-3.5 shadow-2xl"
+              className="absolute right-3 top-14 z-50 w-full max-w-md rounded-xl border border-slate-600 bg-[#060b14] p-4 ring-1 ring-white/10 shadow-[0_24px_64px_rgba(0,0,0,0.95)]"
             >
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-white">Live x402 Agent Endpoint</span>
