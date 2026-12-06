@@ -1,9 +1,10 @@
 # Build & test artifacts
-out/
-out-hedera/
-cache/
-cache_forge/
-lib/
+/out/
+/out-hedera/
+/cache/
+/cache_forge/
+/lib/
+*.tsbuildinfo
 broadcast/**/dry-run/
 broadcast/**/run-[0-9]*.json
 broadcast/**/run-latest.*.json
