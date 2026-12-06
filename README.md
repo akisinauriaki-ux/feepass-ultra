@@ -146,7 +146,7 @@ forge test --match-contract SepoliaForkKillSwitchTest \
 cd agent
 npm ci
 npm run typecheck
-npm test          # 6/6 E2E & hardening tests (domain parity, CUSUM vol, CB, idempotency, security)
+npm test          # 9/9 E2E & hardening tests (domain parity, CUSUM vol, CB, boot reconcile, security)
 npm run build
 
 # Copy ../.env.example -> ../.env with Sepolia & Hedera testnet keys, then start:
@@ -179,6 +179,7 @@ npm run dev       # http://localhost:5173 (connects directly to Sepolia + Hedera
 | Sepolia (`11155111`) | Uniswap v4 `PositionManager` | `0x429ba70129df741b2ca2a85bc3a2a3328e5c09b4` |
 | Sepolia (`11155111`) | Uniswap v4 `StateView` | `0xE1Dd9c3fA50EDB962E442f60DfBc432e24537E4C` |
 | Sepolia (`11155111`) | Circle `USDC` | `0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238` |
+| Sepolia (`11155111`) | Chainlink `ETH / USD` Price Feed | `0x694AA1769357215DE4FAC081bf1f309aDC325306` |
 | Sepolia (`11155111`) | ENSv2 `ETHRegistry` | `0xD4eBcbBdF463C9c45784603Db0dDD499BC44A8B4` |
 | Sepolia (`11155111`) | ENSv2 `ENSV2Resolver` | `0x1cF3989ED3E5EC3cB1d731fC3777323813b61aCf` |
 | Hedera Testnet (`296`) | JSON-RPC Relay / Mirror Node | `https://testnet.hashio.io/api` · `https://testnet.mirrornode.hedera.com` |
