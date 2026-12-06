@@ -84,6 +84,11 @@ function formatCompactFeeUsd(amount: number): string {
   return formatUsd(amount, digits);
 }
 
+function formatCompactSignedUsd(amount: number, grossSavedUsd: number): string {
+  const digits = grossSavedUsd > 0 && grossSavedUsd < 0.01 ? 4 : 2;
+  return formatSignedUsd(amount, digits);
+}
+
 export function SwapProofCard({
   agentUrl,
   agentConnected,
@@ -427,14 +432,18 @@ export function SwapProofCard({
                 <span>Relative fee burden</span>
                 <span className="text-rose-300">100% baseline ({formatFeePct(effectivePublicFeePips)})</span>
               </div>
-              <svg viewBox="0 0 100 5" className="h-1.5 w-full overflow-hidden rounded-full" aria-hidden="true">
-                <rect x="0" y="0" width="100" height="5" rx="2.5" className="fill-slate-800" />
+              <svg
+                viewBox="0 0 100 6"
+                preserveAspectRatio="none"
+                className="block h-1.5 w-full overflow-hidden rounded-full"
+                aria-hidden="true"
+              >
+                <rect x="0" y="0" width="100" height="6" className="fill-slate-800" />
                 <rect
                   x="0"
                   y="0"
                   width="100"
-                  height="5"
-                  rx="2.5"
+                  height="6"
                   className={effectivePublicFeePips >= SURGE_PUBLIC_FEE_PIPS ? "fill-amber-400" : "fill-rose-400/90"}
                 />
               </svg>
@@ -495,10 +504,12 @@ export function SwapProofCard({
                     profitPositive ? "text-emerald-300" : "text-amber-300"
                   }`}
                 >
-                  {formatSignedUsd(cmp.netProfitUsd, 2)}
+                  {formatCompactSignedUsd(cmp.netProfitUsd, cmp.grossSavedUsd)}
                 </div>
                 <div className="font-mono text-[10px] text-slate-400 tabular-nums">
-                  Pass: -{formatUsd(effectivePassPriceUsd, 2)} HBAR
+                  {profitPositive
+                    ? `Pass: -${formatUsd(effectivePassPriceUsd, 2)} HBAR`
+                    : `Pass: -${formatUsd(effectivePassPriceUsd, 2)} (< $${Math.ceil(cmp.breakEvenUsdc)} BE)`}
                 </div>
               </div>
             </div>
@@ -511,9 +522,14 @@ export function SwapProofCard({
                   {vipBarWidth.toFixed(0)}% ({multipleLabel} lower · {formatFeePct(vipFeePips)})
                 </span>
               </div>
-              <svg viewBox="0 0 100 5" className="h-1.5 w-full overflow-hidden rounded-full" aria-hidden="true">
-                <rect x="0" y="0" width="100" height="5" rx="2.5" className="fill-slate-800" />
-                <rect x="0" y="0" width={vipBarWidth} height="5" rx="2.5" className="fill-emerald-400" />
+              <svg
+                viewBox="0 0 100 6"
+                preserveAspectRatio="none"
+                className="block h-1.5 w-full overflow-hidden rounded-full"
+                aria-hidden="true"
+              >
+                <rect x="0" y="0" width="100" height="6" className="fill-slate-800" />
+                <rect x="0" y="0" width={vipBarWidth} height="6" className="fill-emerald-400" />
               </svg>
             </div>
 
@@ -611,7 +627,13 @@ export function SwapProofCard({
                       </>
                     ) : st === "active" ? (
                       <>
-                        <Loader2 className="h-2.5 w-2.5 animate-spin text-blue-300" aria-hidden="true" />
+                        {isBusy ? (
+                          <Loader2 className="h-2.5 w-2.5 animate-spin text-blue-300" aria-hidden="true" />
+                        ) : (
+                          <span className="font-mono text-[10px] text-blue-300">
+                            {agentConnected ? "402" : "WAIT"}
+                          </span>
+                        )}
                         <span className="sr-only">(current step)</span>
                       </>
                     ) : (
@@ -682,7 +704,18 @@ export function SwapProofCard({
           {!agentConnected ? (
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
               <span>
-                Running in <strong>Direct RPC mode</strong>. Point the cockpit at your live HTTPS Render agent URL to settle live <code className="text-amber-100">x402</code> passes.
+                {agentUrl ? (
+                  <>
+                    Agent unreachable at <code className="text-amber-100">{agentUrl}</code> — start the
+                    agent server (or wait for Render wake-up) and hit Refresh to settle live{" "}
+                    <code className="text-amber-100">x402</code> passes.
+                  </>
+                ) : (
+                  <>
+                    Running in <strong>Direct RPC mode</strong>. Point the cockpit at your live HTTPS
+                    Render agent URL to settle live <code className="text-amber-100">x402</code> passes.
+                  </>
+                )}
               </span>
               <button
                 type="button"
