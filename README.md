@@ -15,8 +15,8 @@ Static Uniswap pools trap everyone: calm trading bots overpay `0.30%` on every s
 ## Live Links & Demo
 
 - **Repository:** https://github.com/akisinauriaki-ux/feepass-ultra
-- **Live Cockpit (HTTPS):** `https://akisinauriaki-ux.github.io/feepass-ultra/` *(set live agent via `?agent=<RENDER_URL>` or header button; defaults to direct Sepolia + Hedera RPC & Mirror Node live reads)*
-- **Live x402 Agent Blueprint:** [`render.yaml`](./render.yaml) *(Render Node `24.14.0` HTTPS service exposing `/v1/quote`, `PUT /v1/passes/:clientNonce`, `/v1/ledger`, `POST /v1/demo/simulate-cheat`, `/healthz`, `/readyz`)*
+- **Live Cockpit (HTTPS):** https://akisinauriaki-ux.github.io/feepass-ultra/ *(auto-connected to the live Render `x402` agent, with automatic fallback to direct Sepolia + Hedera RPC & Mirror Node reads)*
+- **Live x402 Agent API (HTTPS):** https://feepass-ultra-agent.onrender.com ([`/readyz`](https://feepass-ultra-agent.onrender.com/readyz) · [`/v1/quote`](https://feepass-ultra-agent.onrender.com/v1/quote) · [`/v1/ledger`](https://feepass-ultra-agent.onrender.com/v1/ledger) · [`render.yaml`](./render.yaml))
 - **Uniswap v4 DX Feedback:** [`FEEDBACK.md`](./FEEDBACK.md)
 
 ---
@@ -102,7 +102,6 @@ feepass-ultra/
 ├── agent/                # Autonomous Node 24 TypeScript x402 merchant agent (SQLite WAL, CB, MAD/CUSUM, HCS)
 ├── web/                  # Single-viewport React + Vite + Tailwind + viem live cockpit
 ├── render.yaml           # One-click Render HTTPS deployment blueprint for agent/
-├── .github/workflows/    # GitHub Pages auto-deploy workflow for web/
 ├── FEEDBACK.md           # Uniswap v4 developer experience feedback (mandatory track deliverable)
 └── foundry.toml          # Dual EVM profiles: default (Cancun / Sepolia) & hedera (Shanghai / 296)
 ```
@@ -155,7 +154,7 @@ npm start         # listens on http://0.0.0.0:8787
 
 Request an `x402` HTTP `402 Payment Required` invoice for the next VIP slot:
 ```bash
-curl -i -X PUT "http://localhost:8787/v1/passes/my-unique-nonce-001" \
+curl -i -X PUT "https://feepass-ultra-agent.onrender.com/v1/passes/my-unique-nonce-001" \
   -H "Content-Type: application/json" \
   -d '{"holder":"0xb4e87845be368d140d06dd45F8C520824F6adB46"}'
 ```
