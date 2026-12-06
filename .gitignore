@@ -4,7 +4,7 @@ out-hedera/
 cache/
 cache_forge/
 lib/
-broadcast/*/dry-run/
+broadcast/**/dry-run/
 broadcast/**/run-[0-9]*.json
 broadcast/**/run-latest.*.json
 broadcast/**/*.lock
