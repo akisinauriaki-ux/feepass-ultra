@@ -201,6 +201,8 @@ export interface OnChainSnapshot {
   poolLiquidity: bigint | null;
   poolTick: number | null;
   ethUsdPrice: number | null;
+  chainlinkEthUsd: number | null;
+  chainlinkUpdatedAt: number | null;
   activeBondTinybar: bigint | null;
   burnedTinybar: bigint | null;
   hbarUsdRate: number | null;

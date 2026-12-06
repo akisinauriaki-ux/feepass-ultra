@@ -42,6 +42,7 @@ import {
 import { LiveCountdown } from "./LiveCountdown";
 import {
   buildBrowserShowcaseCheatProof,
+  formatWalletError,
   lookupEnsSlotOnChain,
   requestAgentSimulateCheat,
   sendHederaSlashTransaction,
@@ -157,7 +158,7 @@ export function ProofBar({
       setSlashTxHash(hash);
       onRefresh();
     } catch (err) {
-      setSlashError(err instanceof Error ? err.message : "Wallet transaction cancelled or reverted");
+      setSlashError(formatWalletError(err));
     } finally {
       setSendingTx(false);
     }

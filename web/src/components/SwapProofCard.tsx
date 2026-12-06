@@ -50,7 +50,8 @@ interface SwapProofCardProps {
   nextPriceUsd: number;
   nextPriceHbar: string | null;
   nextPriceHbarTiny: number;
-  ethUsdPrice: number;
+  chainlinkEthUsd: number | null;
+  poolEthUsd: number | null;
   poolLiquidity: bigint | null;
   connectedAddress: Address | null;
   onConnectWallet: () => Promise<void>;
@@ -94,7 +95,8 @@ export function SwapProofCard({
   nextPriceUsd,
   nextPriceHbar,
   nextPriceHbarTiny,
-  ethUsdPrice,
+  chainlinkEthUsd,
+  poolEthUsd,
   poolLiquidity,
   connectedAddress,
   onConnectWallet,
@@ -121,6 +123,8 @@ export function SwapProofCard({
   const effectivePassPriceUsd =
     previewSurge && liveRegime === "CALM" ? Number((nextPriceUsd * 3).toFixed(2)) : nextPriceUsd;
 
+  const referenceEthUsd = chainlinkEthUsd ?? poolEthUsd ?? 0;
+  const priceReady = referenceEthUsd > 0;
   const amountUsdc = Number(amountInput) || 0;
   const cmp = useMemo(
     () =>
@@ -129,9 +133,9 @@ export function SwapProofCard({
         publicFeePips: effectivePublicFeePips,
         vipFeePips,
         passPriceUsd: effectivePassPriceUsd,
-        ethUsdPrice,
+        ethUsdPrice: priceReady ? referenceEthUsd : 1,
       }),
-    [amountUsdc, effectivePublicFeePips, vipFeePips, effectivePassPriceUsd, ethUsdPrice],
+    [amountUsdc, effectivePublicFeePips, vipFeePips, effectivePassPriceUsd, priceReady, referenceEthUsd],
   );
 
   const holderRaw = manualHolder.trim() || connectedAddress || "";
@@ -297,9 +301,27 @@ export function SwapProofCard({
             {poolLiquidity !== null ? ` · L=${poolLiquidity.toString()}` : ""}
             <ExternalLink className="h-2.5 w-2.5 opacity-70" />
           </a>
-          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-            1 ETH ≈ <strong className="text-slate-200">{formatUsd(ethUsdPrice, 2)}</strong>
-          </span>
+          <a
+            href={sepoliaEtherscanAddressUrl(CONTRACTS.sepoliaChainlinkEthUsd)}
+            target="_blank"
+            rel="noreferrer"
+            title="Live Sepolia Chainlink ETH/USD price feed (latestRoundData)"
+            className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-300 hover:text-white tabular-nums"
+          >
+            Chainlink ETH:{" "}
+            <strong className="text-white">
+              {chainlinkEthUsd !== null ? formatUsd(chainlinkEthUsd, 2) : "…"}
+            </strong>
+            <ExternalLink className="h-2.5 w-2.5 opacity-70" aria-hidden="true" />
+          </a>
+          {poolEthUsd !== null && (
+            <span
+              className="rounded border border-slate-800 bg-slate-900/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-400 tabular-nums"
+              title="Isolated Sepolia testnet Uniswap v4 pool slot0.sqrtPriceX96 (initialized at tick -198080; unarbitraged testnet pool). Fee percentages and USDC savings are exact at any ETH price."
+            >
+              Testnet pool tick: {formatUsd(poolEthUsd, 0)}
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -381,7 +403,8 @@ export function SwapProofCard({
               <div>
                 <div className="text-[10px] font-medium uppercase tracking-wide text-slate-400">Est. Output</div>
                 <div className="mt-0.5 font-mono text-lg font-bold text-slate-100 tabular-nums">
-                  {cmp.publicOutEth.toFixed(5)} <span className="text-xs font-normal text-slate-400">ETH</span>
+                  {priceReady ? cmp.publicOutEth.toFixed(5) : "—"}{" "}
+                  <span className="text-xs font-normal text-slate-400">ETH</span>
                 </div>
                 <div className="font-mono text-[11px] text-slate-400 tabular-nums">
                   ≈ {formatUsd(cmp.publicOutUsdc, 2)} net
@@ -450,7 +473,7 @@ export function SwapProofCard({
               <div>
                 <div className="text-[10px] font-medium uppercase tracking-wide text-slate-400">Est. Output</div>
                 <div className="mt-0.5 font-mono text-base font-bold text-white tabular-nums">
-                  {cmp.vipOutEth.toFixed(5)}
+                  {priceReady ? cmp.vipOutEth.toFixed(5) : "—"}
                 </div>
                 <div className="font-mono text-[10px] text-emerald-300/90 tabular-nums">
                   ETH ({formatUsd(cmp.vipOutUsdc, 2)})

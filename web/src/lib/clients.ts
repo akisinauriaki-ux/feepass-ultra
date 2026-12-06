@@ -20,6 +20,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
 import {
   CALM_PUBLIC_FEE_PIPS,
+  CHAINLINK_AGGREGATOR_ABI,
   CONTRACTS,
   FEE_PASS_HOOK_ABI,
   FEE_PASS_SUBREGISTRY_ABI,
@@ -79,16 +80,107 @@ export const hederaClient = createPublicClient({
   transport: http(CONTRACTS.hederaRpcUrl, { timeout: 10_000, retryCount: 1 }),
 });
 
-interface Eip1193Provider {
+export interface Eip1193Provider {
   request(args: { method: string; params?: unknown[] | Record<string, unknown> }): Promise<unknown>;
   on?(event: string, listener: (...args: unknown[]) => void): void;
   removeListener?(event: string, listener: (...args: unknown[]) => void): void;
+  isMetaMask?: boolean;
+  isRabby?: boolean;
+  isCoinbaseWallet?: boolean;
+  providers?: Eip1193Provider[];
+}
+
+interface Eip6963AnnounceEvent extends Event {
+  detail?: {
+    info?: { uuid?: string; name?: string; rdns?: string };
+    provider?: Eip1193Provider;
+  };
 }
 
 declare global {
   interface Window {
     ethereum?: Eip1193Provider;
   }
+}
+
+const discoveredEip6963Providers: Array<{ name: string; rdns: string; provider: Eip1193Provider }> = [];
+let eip6963Initialized = false;
+
+export function initEip6963Discovery(): void {
+  if (eip6963Initialized || typeof window === "undefined") return;
+  eip6963Initialized = true;
+  window.addEventListener("eip6963:announceProvider", (ev: Event) => {
+    const detail = (ev as Eip6963AnnounceEvent).detail;
+    const provider = detail?.provider;
+    if (!provider) return;
+    if (discoveredEip6963Providers.some((p) => p.provider === provider)) return;
+    discoveredEip6963Providers.push({
+      name: detail?.info?.name ?? "Wallet",
+      rdns: detail?.info?.rdns ?? "",
+      provider,
+    });
+  });
+  window.dispatchEvent(new Event("eip6963:requestProvider"));
+}
+
+export function getInjectedProvider(): Eip1193Provider | null {
+  if (typeof window === "undefined") return null;
+  initEip6963Discovery();
+  if (discoveredEip6963Providers.length > 0) {
+    const preferred =
+      discoveredEip6963Providers.find((p) => p.rdns.includes("metamask") || p.provider.isMetaMask) ??
+      discoveredEip6963Providers.find((p) => p.rdns.includes("rabby") || p.provider.isRabby) ??
+      discoveredEip6963Providers[0]!;
+    return preferred.provider;
+  }
+  const eth = window.ethereum;
+  if (!eth) return null;
+  if (Array.isArray(eth.providers) && eth.providers.length > 0) {
+    return (
+      eth.providers.find((p) => p.isMetaMask && !p.isRabby) ??
+      eth.providers.find((p) => p.isRabby) ??
+      eth.providers[0]!
+    );
+  }
+  return eth;
+}
+
+/**
+ * Formats EIP-1193 plain-object wallet errors (`{ code, message }`) and viem errors into
+ * actionable guidance instead of collapsing them into generic "Wallet connection failed".
+ */
+export function formatWalletError(err: unknown): string {
+  const obj = typeof err === "object" && err !== null ? (err as Record<string, unknown>) : null;
+  const cause =
+    obj && typeof obj.cause === "object" && obj.cause !== null
+      ? (obj.cause as Record<string, unknown>)
+      : null;
+  const rawCode = obj?.code ?? cause?.code;
+  const code = typeof rawCode === "number" ? rawCode : undefined;
+  const rawMsg =
+    (typeof obj?.shortMessage === "string" && obj.shortMessage) ||
+    (typeof obj?.message === "string" && obj.message) ||
+    (typeof cause?.message === "string" && cause.message) ||
+    (err instanceof Error ? err.message : "");
+  const lower = rawMsg.toLowerCase();
+
+  if (code === 4001 || lower.includes("user rejected") || lower.includes("user denied")) {
+    return "Connection cancelled in wallet — click Connect Wallet anytime to try again.";
+  }
+  if (
+    code === -32002 ||
+    lower.includes("already pending") ||
+    lower.includes("request of type 'wallet_requestpermissions'")
+  ) {
+    return "Wallet approval popup is already pending — click your MetaMask / wallet extension icon in the browser toolbar to approve or dismiss it, then retry.";
+  }
+  if (lower.includes("locked")) {
+    return "Your wallet extension is locked — unlock it and click Connect Wallet again.";
+  }
+  if (rawMsg) {
+    return code !== undefined ? `${rawMsg} (code ${code})` : rawMsg;
+  }
+  return "Wallet did not respond. Check your browser wallet extension icon or paste a 0x… Sepolia address manually.";
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -574,6 +666,11 @@ export async function fetchDirectOnChainSnapshot(): Promise<OnChainSnapshot> {
         ];
       }).flat(),
     }),
+    sepoliaClient.readContract({
+      address: CONTRACTS.sepoliaChainlinkEthUsd,
+      abi: CHAINLINK_AGGREGATOR_ABI,
+      functionName: "latestRoundData",
+    }),
   ]);
 
   const hederaPromise = Promise.allSettled([
@@ -636,6 +733,26 @@ export async function fetchDirectOnChainSnapshot(): Promise<OnChainSnapshot> {
   const slot0Res = sep[5];
   const liqRes = sep[6];
   const slotsMcRes = sep[7];
+  const chainlinkRes = sep[8];
+
+  let chainlinkEthUsd: number | null = null;
+  let chainlinkUpdatedAt: number | null = null;
+  if (chainlinkRes.status === "fulfilled") {
+    const [roundId, answer, , updatedAt, answeredInRound] = chainlinkRes.value as readonly [
+      bigint,
+      bigint,
+      bigint,
+      bigint,
+      bigint,
+    ];
+    if (answer > 0n && updatedAt > 0n && answeredInRound >= roundId) {
+      const price = Number(answer) / 1e8;
+      if (Number.isFinite(price) && price > 10 && price < 1_000_000) {
+        chainlinkEthUsd = price;
+        chainlinkUpdatedAt = Number(updatedAt);
+      }
+    }
+  }
 
   const publicDynamicFee = pubFeeRes.status === "fulfilled" ? Number(pubFeeRes.value) : CALM_PUBLIC_FEE_PIPS;
   const vipFee = vipFeeRes.status === "fulfilled" ? Number(vipFeeRes.value) : VIP_FEE_PIPS;
@@ -773,6 +890,8 @@ export async function fetchDirectOnChainSnapshot(): Promise<OnChainSnapshot> {
     poolLiquidity,
     poolTick,
     ethUsdPrice,
+    chainlinkEthUsd,
+    chainlinkUpdatedAt,
     activeBondTinybar,
     burnedTinybar,
     hbarUsdRate,
@@ -832,33 +951,92 @@ export async function lookupEnsSlotOnChain(
   };
 }
 
+let inFlightConnect: Promise<{ address: Address; chainId: number }> | null = null;
+
+async function readChainId(provider: Eip1193Provider): Promise<number> {
+  const chainHex = (await provider.request({ method: "eth_chainId" })) as string;
+  const parsed = parseInt(chainHex, 16);
+  return Number.isFinite(parsed) ? parsed : CONTRACTS.sepoliaChainId;
+}
+
+export async function getAlreadyConnectedWallet(): Promise<{ address: Address; chainId: number } | null> {
+  const provider = getInjectedProvider();
+  if (!provider) return null;
+  try {
+    const existing = (await provider.request({ method: "eth_accounts" })) as string[];
+    const first = existing?.[0];
+    if (!first) return null;
+    return { address: getAddress(first), chainId: await readChainId(provider) };
+  } catch {
+    return null;
+  }
+}
+
 export async function connectInjectedWallet(): Promise<{ address: Address; chainId: number }> {
-  if (!window.ethereum) {
-    throw new Error("No EVM wallet detected. Install MetaMask or Rabby to sign live transactions.");
+  if (inFlightConnect) return inFlightConnect;
+
+  const work = (async () => {
+    const provider = getInjectedProvider();
+    if (!provider) {
+      throw new Error(
+        "No EVM wallet detected in this browser tab. Open this URL in Chrome/Brave with MetaMask or Rabby, or paste any 0x… Sepolia address manually.",
+      );
+    }
+
+    // 1. Check already-authorized accounts first (avoids duplicate popup / -32002 error)
+    try {
+      const existing = (await provider.request({ method: "eth_accounts" })) as string[];
+      if (existing?.[0]) {
+        return { address: getAddress(existing[0]), chainId: await readChainId(provider) };
+      }
+    } catch {
+      // Fall through to eth_requestAccounts
+    }
+
+    // 2. Request accounts with 45s safety timeout so dismissed/stuck extension prompts never lock the button forever
+    const reqPromise = provider.request({ method: "eth_requestAccounts" }) as Promise<string[]>;
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(
+        () =>
+          reject(
+            new Error(
+              "Wallet prompt timed out — open your MetaMask / wallet extension icon in the browser toolbar to approve or dismiss any pending request, then retry.",
+            ),
+          ),
+        45_000,
+      ),
+    );
+    const accounts = await Promise.race([reqPromise, timeoutPromise]);
+    const first = accounts?.[0];
+    if (!first) {
+      throw new Error("Wallet returned no active account. Select an account in your wallet and retry.");
+    }
+    return { address: getAddress(first), chainId: await readChainId(provider) };
+  })();
+
+  inFlightConnect = work;
+  try {
+    return await work;
+  } finally {
+    inFlightConnect = null;
   }
-  const accounts = (await window.ethereum.request({ method: "eth_requestAccounts" })) as string[];
-  const first = accounts?.[0];
-  if (!first) {
-    throw new Error("Wallet returned no active account.");
-  }
-  const chainHex = (await window.ethereum.request({ method: "eth_chainId" })) as string;
-  return { address: getAddress(first), chainId: parseInt(chainHex, 16) };
 }
 
 export async function ensureHederaTestnetChain(): Promise<void> {
-  if (!window.ethereum) {
+  const provider = getInjectedProvider();
+  if (!provider) {
     throw new Error("No EVM wallet detected.");
   }
   const targetHex = "0x128"; // 296
   try {
-    await window.ethereum.request({
+    await provider.request({
       method: "wallet_switchEthereumChain",
       params: [{ chainId: targetHex }],
     });
   } catch (err: unknown) {
     const code = (err as { code?: number })?.code;
     if (code === 4902) {
-      await window.ethereum.request({
+      await provider.request({
         method: "wallet_addEthereumChain",
         params: [
           {
@@ -872,14 +1050,15 @@ export async function ensureHederaTestnetChain(): Promise<void> {
       });
       return;
     }
-    throw err;
+    throw new Error(formatWalletError(err));
   }
 }
 
 export async function sendHederaSlashTransaction(proof: SimulateCheatProofResult): Promise<Hex> {
   // Always validate proof and pin transaction target to canonical HonestyBondVault
   validateSlashProof(proof);
-  if (!window.ethereum) {
+  const provider = getInjectedProvider();
+  if (!provider) {
     throw new Error("No EVM wallet detected. Connect MetaMask/Rabby to submit on Hedera Testnet (296).");
   }
   const { address } = await connectInjectedWallet();
@@ -887,7 +1066,7 @@ export async function sendHederaSlashTransaction(proof: SimulateCheatProofResult
   const walletClient = createWalletClient({
     account: address,
     chain: hederaTestnet,
-    transport: custom(window.ethereum),
+    transport: custom(provider),
   });
   return walletClient.sendTransaction({
     account: address,

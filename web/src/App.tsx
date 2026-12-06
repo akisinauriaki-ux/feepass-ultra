@@ -32,6 +32,10 @@ import {
   connectInjectedWallet,
   fetchAgentSnapshot,
   fetchDirectOnChainSnapshot,
+  formatWalletError,
+  getAlreadyConnectedWallet,
+  getInjectedProvider,
+  initEip6963Discovery,
   normalizeAgentUrl,
   resolveInitialAgentUrlState,
 } from "./lib/clients";
@@ -68,6 +72,7 @@ export function App() {
 
   const [connectedAddress, setConnectedAddress] = useState<Address | null>(null);
   const [walletChainId, setWalletChainId] = useState<number | null>(null);
+  const [walletConnecting, setWalletConnecting] = useState(false);
   const [walletError, setWalletError] = useState<string | null>(null);
 
   const [selectedSlotLabel, setSelectedSlotLabel] = useState("vip-1");
@@ -100,14 +105,27 @@ export function App() {
     };
   }, [showSettings]);
 
-  // Keep connected wallet address & chainId synced when user switches in MetaMask/Rabby
+  // Discover EIP-6963 wallets, pick up already-authorized accounts silently, and sync changes
   useEffect(() => {
-    const provider = window.ethereum;
-    if (!provider?.on || !provider.removeListener) return;
+    initEip6963Discovery();
+    let mounted = true;
+    void getAlreadyConnectedWallet().then((res) => {
+      if (mounted && res) {
+        setConnectedAddress(res.address);
+        setWalletChainId(res.chainId);
+      }
+    });
+    const provider = getInjectedProvider();
+    if (!provider?.on || !provider.removeListener) {
+      return () => {
+        mounted = false;
+      };
+    }
     const onAccountsChanged = (accounts: unknown) => {
       const list = Array.isArray(accounts) ? accounts : [];
       const first = typeof list[0] === "string" && isAddress(list[0]) ? getAddress(list[0]) : null;
       setConnectedAddress(first);
+      if (first) setWalletError(null);
     };
     const onChainChanged = (chainHex: unknown) => {
       if (typeof chainHex === "string") {
@@ -118,6 +136,7 @@ export function App() {
     provider.on("accountsChanged", onAccountsChanged);
     provider.on("chainChanged", onChainChanged);
     return () => {
+      mounted = false;
       provider.removeListener?.("accountsChanged", onAccountsChanged);
       provider.removeListener?.("chainChanged", onChainChanged);
     };
@@ -174,15 +193,19 @@ export function App() {
   }, [refreshAll]);
 
   const handleConnectWallet = useCallback(async () => {
+    if (walletConnecting) return;
     setWalletError(null);
+    setWalletConnecting(true);
     try {
       const { address, chainId } = await connectInjectedWallet();
       setConnectedAddress(address);
       setWalletChainId(chainId);
     } catch (err) {
-      setWalletError(err instanceof Error ? err.message : "Wallet connection failed");
+      setWalletError(formatWalletError(err));
+    } finally {
+      setWalletConnecting(false);
     }
-  }, []);
+  }, [walletConnecting]);
 
   const handleSaveAgentUrl = () => {
     const clean = normalizeAgentUrl(agentDraft);
@@ -262,7 +285,8 @@ export function App() {
     ledger?.circuit.state ??
     (onChain?.sepoliaOk && onChain?.hederaOk ? "RPC_OK" : "SYNCING");
 
-  const ethUsdPrice = onChain?.ethUsdPrice ?? 2500;
+  const chainlinkEthUsd = onChain?.chainlinkEthUsd ?? null;
+  const poolEthUsd = onChain?.ethUsdPrice ?? null;
 
   return (
     <div className="bg-grid-subtle min-h-dvh w-full px-3 py-3 sm:px-5 sm:py-4">
@@ -340,15 +364,23 @@ export function App() {
             {/* Secondary ghost button so Buy Slot #N stays the single primary CTA [17a_design_systems:patterns:23] */}
             <button
               type="button"
+              disabled={walletConnecting}
               onClick={() => void handleConnectWallet()}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+              title={
+                connectedAddress
+                  ? `Connected: ${connectedAddress} (chain ${walletChainId ?? "?"})`
+                  : "Connect MetaMask, Rabby, or any EIP-6963 browser wallet"
+              }
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-60 cursor-pointer ${
                 connectedAddress
                   ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
                   : "border-slate-600 bg-slate-900 text-slate-100 hover:border-slate-400 hover:bg-slate-800"
               }`}
             >
               <Wallet className="h-3.5 w-3.5" aria-hidden="true" />
-              {connectedAddress ? (
+              {walletConnecting ? (
+                "Approve in Wallet…"
+              ) : connectedAddress ? (
                 <span className="font-mono">
                   {shortenHex(connectedAddress, 5, 4)}
                   {walletChainId ? ` (${walletChainId})` : ""}
@@ -529,7 +561,8 @@ export function App() {
             nextPriceUsd={nextPriceUsd}
             nextPriceHbar={nextPriceHbar}
             nextPriceHbarTiny={nextPriceHbarTiny}
-            ethUsdPrice={ethUsdPrice}
+            chainlinkEthUsd={chainlinkEthUsd}
+            poolEthUsd={poolEthUsd}
             poolLiquidity={onChain?.poolLiquidity ?? null}
             connectedAddress={connectedAddress}
             onConnectWallet={handleConnectWallet}

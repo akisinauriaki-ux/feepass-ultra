@@ -16,6 +16,7 @@ export const CONTRACTS = {
   sepoliaPoolId: "0x58fa8575cc5a8b6e831466f0d88517a4c372d6abbc4a4c03e8209aaf119aad84" as Hex,
   sepoliaPoolManager: "0xE03A1074c86CFeDd5C142C4F04F1a1536e203543" as Address,
   sepoliaStateView: "0xE1Dd9c3fA50EDB962E442f60DfBc432e24537E4C" as Address,
+  sepoliaChainlinkEthUsd: "0x694AA1769357215DE4FAC081bf1f309aDC325306" as Address,
   sepoliaUsdc: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238" as Address,
   sepoliaEnsEthRegistry: "0xD4eBcbBdF463C9c45784603Db0dDD499BC44A8B4" as Address,
   sepoliaEnsResolver: "0x1cF3989ED3E5EC3cB1d731fC3777323813b61aCf" as Address,
@@ -142,6 +143,29 @@ export const FEE_PASS_SUBREGISTRY_ABI = [
     stateMutability: "view",
     inputs: [{ name: "anyId", type: "uint256" }],
     outputs: [{ name: "", type: "uint64" }],
+  },
+] as const;
+
+export const CHAINLINK_AGGREGATOR_ABI = [
+  {
+    type: "function",
+    name: "latestRoundData",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [
+      { name: "roundId", type: "uint80" },
+      { name: "answer", type: "int256" },
+      { name: "startedAt", type: "uint256" },
+      { name: "updatedAt", type: "uint256" },
+      { name: "answeredInRound", type: "uint80" },
+    ],
+  },
+  {
+    type: "function",
+    name: "decimals",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint8" }],
   },
 ] as const;
 
