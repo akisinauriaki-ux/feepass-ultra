@@ -30,7 +30,6 @@ import type {
 } from "../types";
 import {
   computeSwapComparison,
-  formatCountdown,
   formatFeePct,
   formatSignedUsd,
   formatTinybarsToHbar,
@@ -38,12 +37,12 @@ import {
   shortenHex,
 } from "../lib/math";
 import { putAgentPass } from "../lib/clients";
+import { LiveCountdown } from "./LiveCountdown";
 
 interface SwapProofCardProps {
   agentUrl: string;
   agentConnected: boolean;
   windowId: number;
-  nowSec: number;
   liveRegime: MarketRegime;
   livePublicFeePips: number;
   vipFeePips: number;
@@ -78,11 +77,16 @@ function makeClientNonce(windowId: number, holder: string): string {
   return `fp-${windowId}-${shortHolder}-${rnd}`;
 }
 
+function formatCompactFeeUsd(amount: number): string {
+  const abs = Math.abs(amount);
+  const digits = abs > 0 && abs < 0.01 ? 4 : 2;
+  return formatUsd(amount, digits);
+}
+
 export function SwapProofCard({
   agentUrl,
   agentConnected,
   windowId,
-  nowSec,
   liveRegime,
   livePublicFeePips,
   vipFeePips,
@@ -269,6 +273,11 @@ export function SwapProofCard({
 
   const profitPositive = cmp.netProfitUsd > 0;
   const multipleLabel = `${cmp.feeMultiple.toFixed(cmp.feeMultiple % 1 === 0 ? 0 : 1)}×`;
+  const vipBarWidth = Math.max(
+    4,
+    Math.min(100, effectivePublicFeePips > 0 ? (vipFeePips / effectivePublicFeePips) * 100 : 100),
+  );
+  const holderInvalid = holderRaw.length > 0 && !holderValid;
 
   return (
     <section className="card-surface rounded-xl p-4" aria-label="Side-by-side swap proof">
@@ -294,8 +303,8 @@ export function SwapProofCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center rounded-lg border border-slate-700 bg-slate-950/90 px-2 py-1">
-            <label htmlFor="swap-usdc-input" className="mr-1.5 text-[10px] font-medium text-slate-400">
+          <div className="input-shell flex items-center rounded-lg border border-slate-700 bg-slate-950/90 px-2 py-1 transition-colors">
+            <label htmlFor="swap-usdc-input" className="mr-1.5 text-[10px] font-semibold text-slate-300">
               SWAP
             </label>
             <input
@@ -306,9 +315,9 @@ export function SwapProofCard({
               step={10}
               value={amountInput}
               onChange={(e) => setAmountInput(e.target.value)}
-              className="w-16 bg-transparent font-mono text-xs font-semibold text-white outline-none tabular-nums"
+              className="w-16 bg-transparent font-mono text-xs font-semibold text-white tabular-nums"
             />
-            <span className="text-[10px] font-mono text-slate-400">USDC</span>
+            <span className="text-[10px] font-mono text-slate-300">USDC</span>
           </div>
 
           <div className="hidden sm:flex items-center gap-1">
@@ -330,11 +339,12 @@ export function SwapProofCard({
 
           <button
             type="button"
+            aria-pressed={previewSurge}
             onClick={() => setPreviewSurge((v) => !v)}
             className={`rounded-md border px-2 py-1 text-[10px] font-semibold transition-colors cursor-pointer ${
               previewSurge
                 ? "border-amber-500/60 bg-amber-500/15 text-amber-200"
-                : "border-slate-700 bg-slate-900 text-slate-400 hover:border-slate-500 hover:text-slate-200"
+                : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500 hover:text-white"
             }`}
             title="Preview swap fee math during a CUSUM volatility surge (0.80% public fee vs 0.05% VIP)"
           >
@@ -369,31 +379,50 @@ export function SwapProofCard({
 
             <div className="mt-3.5 grid grid-cols-2 gap-2.5 rounded-lg border border-slate-800/90 bg-slate-900/50 p-3">
               <div>
-                <div className="text-[10px] uppercase tracking-wide text-slate-500">Est. Output</div>
+                <div className="text-[10px] font-medium uppercase tracking-wide text-slate-400">Est. Output</div>
                 <div className="mt-0.5 font-mono text-lg font-bold text-slate-100 tabular-nums">
-                  {cmp.publicOutEth.toFixed(6)} <span className="text-xs font-normal text-slate-400">ETH</span>
+                  {cmp.publicOutEth.toFixed(5)} <span className="text-xs font-normal text-slate-400">ETH</span>
                 </div>
                 <div className="font-mono text-[11px] text-slate-400 tabular-nums">
-                  ≈ {formatUsd(cmp.publicOutUsdc, 4)} net
+                  ≈ {formatUsd(cmp.publicOutUsdc, 2)} net
                 </div>
               </div>
               <div className="border-l border-slate-800 pl-3">
-                <div className="text-[10px] uppercase tracking-wide text-slate-500">Pool Fee Deducted</div>
+                <div className="text-[10px] font-medium uppercase tracking-wide text-slate-400">Pool Fee Deducted</div>
                 <div className="mt-0.5 font-mono text-lg font-bold text-rose-400 tabular-nums">
-                  -{formatUsd(cmp.publicFeeUsd, 4)}
+                  -{formatCompactFeeUsd(cmp.publicFeeUsd)}
                 </div>
-                <div className="font-mono text-[11px] text-slate-500 tabular-nums">
+                <div className="font-mono text-[11px] text-slate-400 tabular-nums">
                   {effectivePublicFeePips} pips · no VIP pass
                 </div>
               </div>
             </div>
+
+            {/* Proportional inline fee-ratio bar (CSP-safe SVG, zero inline style) */}
+            <div className="mt-2.5 space-y-1">
+              <div className="flex items-center justify-between font-mono text-[10px] text-slate-400 tabular-nums">
+                <span>Relative fee burden</span>
+                <span className="text-rose-300">100% baseline ({formatFeePct(effectivePublicFeePips)})</span>
+              </div>
+              <svg viewBox="0 0 100 5" className="h-1.5 w-full overflow-hidden rounded-full" aria-hidden="true">
+                <rect x="0" y="0" width="100" height="5" rx="2.5" className="fill-slate-800" />
+                <rect
+                  x="0"
+                  y="0"
+                  width="100"
+                  height="5"
+                  rx="2.5"
+                  className={effectivePublicFeePips >= SURGE_PUBLIC_FEE_PIPS ? "fill-amber-400" : "fill-rose-400/90"}
+                />
+              </svg>
+            </div>
           </div>
 
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/30 px-3 py-2 text-[11px] text-slate-400">
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/30 px-3 py-2 text-[11px] text-slate-300">
             <span>
-              Hook return: <code className="text-slate-300">lpFee | OVERRIDE_FEE_FLAG</code>
+              Hook return: <code className="text-slate-200">lpFee | OVERRIDE_FEE_FLAG</code>
             </span>
-            <span className="font-mono text-[10px] text-slate-500">
+            <span className="font-mono text-[10px] text-slate-400 tabular-nums">
               Break-even VIP swap: {formatUsd(cmp.breakEvenUsdc, 0)}
             </span>
           </div>
@@ -419,25 +448,25 @@ export function SwapProofCard({
 
             <div className="mt-2.5 grid grid-cols-3 gap-2 rounded-lg border border-emerald-500/25 bg-slate-950/60 p-2.5">
               <div>
-                <div className="text-[10px] uppercase tracking-wide text-slate-400">Est. Output</div>
+                <div className="text-[10px] font-medium uppercase tracking-wide text-slate-400">Est. Output</div>
                 <div className="mt-0.5 font-mono text-base font-bold text-white tabular-nums">
-                  {cmp.vipOutEth.toFixed(6)}
+                  {cmp.vipOutEth.toFixed(5)}
                 </div>
-                <div className="font-mono text-[10px] text-emerald-300/80 tabular-nums">
+                <div className="font-mono text-[10px] text-emerald-300/90 tabular-nums">
                   ETH ({formatUsd(cmp.vipOutUsdc, 2)})
                 </div>
               </div>
               <div className="border-l border-emerald-500/15 pl-2.5">
-                <div className="text-[10px] uppercase tracking-wide text-slate-400">Fee Saved</div>
+                <div className="text-[10px] font-medium uppercase tracking-wide text-slate-400">Fee Saved</div>
                 <div className="mt-0.5 font-mono text-base font-bold text-emerald-300 tabular-nums">
-                  +{formatUsd(cmp.grossSavedUsd, 2)}
+                  +{formatCompactFeeUsd(cmp.grossSavedUsd)}
                 </div>
                 <div className="font-mono text-[10px] text-slate-400 tabular-nums">
-                  Fee: -{formatUsd(cmp.vipFeeUsd, 2)}
+                  Fee: -{formatCompactFeeUsd(cmp.vipFeeUsd)}
                 </div>
               </div>
               <div className="border-l border-emerald-500/15 pl-2.5">
-                <div className="text-[10px] uppercase tracking-wide text-slate-400">Net After Pass</div>
+                <div className="text-[10px] font-medium uppercase tracking-wide text-slate-400">Net After Pass</div>
                 <div
                   className={`mt-0.5 font-mono text-base font-bold tabular-nums ${
                     profitPositive ? "text-emerald-300" : "text-amber-300"
@@ -451,17 +480,37 @@ export function SwapProofCard({
               </div>
             </div>
 
+            {/* VIP proportional fee-ratio bar */}
+            <div className="mt-2 space-y-1">
+              <div className="flex items-center justify-between font-mono text-[10px] text-slate-400 tabular-nums">
+                <span>VIP fee share vs public</span>
+                <span className="text-emerald-300">
+                  {vipBarWidth.toFixed(0)}% ({multipleLabel} lower · {formatFeePct(vipFeePips)})
+                </span>
+              </div>
+              <svg viewBox="0 0 100 5" className="h-1.5 w-full overflow-hidden rounded-full" aria-hidden="true">
+                <rect x="0" y="0" width="100" height="5" rx="2.5" className="fill-slate-800" />
+                <rect x="0" y="0" width={vipBarWidth} height="5" rx="2.5" className="fill-emerald-400" />
+              </svg>
+            </div>
+
             {/* Holder Address Input + Zero Double-Click CTA */}
             <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
-              <div className="flex flex-1 items-center rounded-lg border border-slate-700/90 bg-slate-950/90 px-2.5 py-1.5">
+              <div
+                className={`input-shell flex flex-1 items-center rounded-lg border bg-slate-950/90 px-2.5 py-1.5 transition-colors ${
+                  holderInvalid ? "border-rose-500/80" : "border-slate-700/90"
+                }`}
+              >
                 <input
                   type="text"
                   value={manualHolder || connectedAddress || ""}
                   onChange={(e) => setManualHolder(e.target.value)}
                   disabled={isBusy || phase === "ISSUED"}
+                  aria-invalid={holderInvalid}
+                  aria-describedby={holderInvalid ? "holder-address-error" : undefined}
                   placeholder="Sepolia holder 0x… (or connect wallet)"
                   aria-label="Sepolia VIP pass holder EVM address"
-                  className="w-full bg-transparent font-mono text-[11px] text-slate-100 placeholder:text-slate-500 outline-none disabled:opacity-60"
+                  className="w-full bg-transparent font-mono text-[11px] text-slate-100 placeholder:text-slate-400 disabled:opacity-60"
                 />
                 {!connectedAddress && (
                   <button
@@ -476,33 +525,42 @@ export function SwapProofCard({
 
               <button
                 type="button"
-                disabled={isBusy || nextSlotId === null || (holderRaw.length > 0 && !holderValid)}
+                disabled={isBusy || nextSlotId === null || holderInvalid}
                 onClick={() => void handleBuyClick()}
                 className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 shadow-sm transition-all hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
               >
                 {isBusy ? (
                   <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                     Locked…
                   </>
                 ) : phase === "ISSUED" ? (
                   <>
-                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                     Replay Pass
                   </>
                 ) : (
                   <>
-                    <Lock className="h-3.5 w-3.5" />
+                    <Lock className="h-3.5 w-3.5" aria-hidden="true" />
                     Buy Slot #{slotNum} ({formatUsd(nextPriceUsd)} HBAR)
-                    <ArrowRight className="h-3.5 w-3.5" />
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </>
                 )}
               </button>
             </div>
+            {holderInvalid && (
+              <p
+                id="holder-address-error"
+                role="alert"
+                className="mt-1 font-mono text-[10px] text-rose-300"
+              >
+                Enter a valid 42-character Sepolia EVM address starting with 0x.
+              </p>
+            )}
           </div>
 
-          {/* 4-Step Live Progress Stepper (Zero Mystery Spinners) */}
-          <div className="mt-2.5 grid grid-cols-4 gap-1.5" aria-label="4-step VIP pass progress stepper">
+          {/* Semantic 4-Step Live Progress Stepper [13_inclusive_components:decisions:68] */}
+          <ol className="mt-2.5 grid grid-cols-4 gap-1.5" aria-label="4-step VIP pass progress stepper">
             {[
               { n: 1, title: "x402 HBAR", eta: "~3s" },
               { n: 2, title: "ENSv2 Mint", eta: "~12s" },
@@ -511,37 +569,46 @@ export function SwapProofCard({
             ].map((s, idx) => {
               const st = stepStates[idx]!;
               return (
-                <div
+                <li
                   key={s.n}
                   className={`rounded-md border px-2 py-1 text-[10px] transition-colors ${
                     st === "done"
                       ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
                       : st === "active"
                         ? "border-blue-400/60 bg-blue-500/15 text-blue-200"
-                        : "border-slate-800 bg-slate-950/60 text-slate-500"
+                        : "border-slate-800 bg-slate-950/60 text-slate-400"
                   }`}
                 >
                   <div className="flex items-center justify-between font-mono font-semibold">
                     <span>[{s.n}]</span>
                     {st === "done" ? (
-                      <Check className="h-2.5 w-2.5 text-emerald-300" />
+                      <>
+                        <Check className="h-2.5 w-2.5 text-emerald-300" aria-hidden="true" />
+                        <span className="sr-only">(completed)</span>
+                      </>
                     ) : st === "active" ? (
-                      <Loader2 className="h-2.5 w-2.5 animate-spin text-blue-300" />
+                      <>
+                        <Loader2 className="h-2.5 w-2.5 animate-spin text-blue-300" aria-hidden="true" />
+                        <span className="sr-only">(current step)</span>
+                      </>
                     ) : (
-                      <span className="text-[9px] opacity-75">{s.eta}</span>
+                      <span className="text-[10px] text-slate-400">{s.eta}</span>
                     )}
                   </div>
                   <div className="truncate font-medium">{s.title}</div>
-                </div>
+                </li>
               );
             })}
-          </div>
+          </ol>
         </div>
       </div>
 
       {/* Inline Phase Output: 402 Invoice / Issued Pass / Verified Phase 2 Proof */}
       {errorMsg && (
-        <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+        <div
+          role="alert"
+          className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
+        >
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
             <span>{errorMsg}</span>
@@ -608,8 +675,9 @@ export function SwapProofCard({
                 type="text"
                 value={paymentSigInput}
                 onChange={(e) => setPaymentSigInput(e.target.value)}
+                aria-label="Base64 PAYMENT-SIGNATURE header"
                 placeholder="Paste base64 PAYMENT-SIGNATURE header (from @x402/hedera client) to settle live…"
-                className="flex-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-blue-400"
+                className="flex-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-400 focus:border-blue-400"
               />
               <button
                 type="button"
@@ -640,10 +708,14 @@ export function SwapProofCard({
       )}
 
       {phase === "ISSUED" && issuedPass && (
-        <div className="mt-2.5 rounded-lg border border-emerald-500/50 bg-emerald-950/30 p-3 text-xs">
+        <div
+          role="status"
+          aria-live="polite"
+          className="mt-2.5 rounded-lg border border-emerald-500/50 bg-emerald-950/30 p-3 text-xs"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <ShieldCheck className="h-4 w-4 text-emerald-400" />
+              <ShieldCheck className="h-4 w-4 text-emerald-400" aria-hidden="true" />
               <strong className="text-emerald-200">{issuedPass.ensName} ISSUED</strong>
               {issuedPass.idempotentReplay && (
                 <span className="rounded bg-blue-500/20 px-1.5 py-0.5 font-mono text-[10px] text-blue-200">
@@ -651,7 +723,7 @@ export function SwapProofCard({
                 </span>
               )}
               <span className="font-mono text-[11px] text-slate-300 tabular-nums">
-                Expires in {formatCountdown(issuedPass.sepoliaExpiry, nowSec)}
+                Expires in <LiveCountdown targetUnixSec={issuedPass.sepoliaExpiry} />
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -744,15 +816,20 @@ export function SwapProofCard({
         </div>
         <button
           type="button"
+          aria-expanded={showReceiptInspector}
+          aria-controls="cli-curl-panel"
           onClick={() => setShowReceiptInspector((v) => !v)}
-          className="font-mono text-[10px] text-slate-400 underline decoration-slate-700 underline-offset-2 hover:text-slate-200 cursor-pointer"
+          className="font-mono text-[10px] text-slate-300 underline decoration-slate-600 underline-offset-2 hover:text-white cursor-pointer"
         >
           {showReceiptInspector ? "Hide CLI snippet" : "Agent/Bot curl ↗"}
         </button>
       </div>
 
       {showReceiptInspector && phase !== "AWAITING_X402" && (
-        <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 font-mono text-[10px] text-slate-300">
+        <div
+          id="cli-curl-panel"
+          className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 font-mono text-[10px] text-slate-300"
+        >
           <div className="overflow-x-auto whitespace-nowrap">{curlCommand}</div>
           <button
             type="button"

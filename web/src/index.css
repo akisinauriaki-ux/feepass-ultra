@@ -27,6 +27,24 @@
       Consolas,
       monospace;
   }
+
+  /* High-contrast keyboard focus indicator without mouse-click rings [css_in_depth:decisions:33] */
+  a:focus-visible,
+  button:focus-visible,
+  select:focus-visible,
+  input:focus-visible {
+    outline: 2px solid #34d399;
+    outline-offset: 2px;
+  }
+
+  .input-shell:focus-within {
+    border-color: rgba(52, 211, 153, 0.85);
+    box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.2);
+  }
+
+  .input-shell input:focus-visible {
+    outline: none;
+  }
 }
 
 .tabular-nums {
@@ -35,16 +53,16 @@
 
 .card-surface {
   background: linear-gradient(180deg, rgba(16, 23, 38, 0.94) 0%, rgba(11, 16, 28, 0.96) 100%);
-  border: 1px solid rgba(51, 65, 85, 0.6);
+  border: 1px solid rgba(51, 65, 85, 0.65);
   box-shadow: 0 12px 32px -18px rgba(0, 0, 0, 0.75);
 }
 
 .card-vip {
-  background: linear-gradient(180deg, rgba(6, 42, 33, 0.42) 0%, rgba(10, 20, 31, 0.96) 100%);
-  border: 1px solid rgba(16, 185, 129, 0.45);
+  background: linear-gradient(180deg, rgba(6, 42, 33, 0.44) 0%, rgba(10, 20, 31, 0.96) 100%);
+  border: 1px solid rgba(16, 185, 129, 0.48);
   box-shadow:
-    0 0 0 1px rgba(16, 185, 129, 0.12) inset,
-    0 12px 30px -18px rgba(16, 185, 129, 0.35);
+    0 0 0 1px rgba(16, 185, 129, 0.14) inset,
+    0 12px 30px -18px rgba(16, 185, 129, 0.38);
 }
 
 .bg-grid-subtle {
@@ -58,4 +76,14 @@
     100% 100%,
     40px 40px,
     40px 40px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

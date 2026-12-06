@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
@@ -35,11 +35,11 @@ import type {
 } from "../types";
 import {
   SLOT_CURVE,
-  formatCountdown,
   formatTinybarsToHbar,
   formatUsd,
   shortenHex,
 } from "../lib/math";
+import { LiveCountdown } from "./LiveCountdown";
 import {
   buildBrowserShowcaseCheatProof,
   lookupEnsSlotOnChain,
@@ -52,7 +52,6 @@ interface ProofBarProps {
   agentConnected: boolean;
   ledger: LedgerResponse | null;
   onChain: OnChainSnapshot | null;
-  nowSec: number;
   selectedSlotLabel: string;
   selectedSlotHolder: string | null;
   connectedAddress: Address | null;
@@ -66,7 +65,6 @@ export function ProofBar({
   agentConnected,
   ledger,
   onChain,
-  nowSec,
   selectedSlotLabel,
   selectedSlotHolder,
   connectedAddress,
@@ -78,6 +76,8 @@ export function ProofBar({
   const [ensLoading, setEnsLoading] = useState(false);
   const [ensResult, setEnsResult] = useState<EnsLookupResult | null>(null);
   const [ensError, setEnsError] = useState<string | null>(null);
+  // Monotonic sequence guard prevents stale RPC responses overwriting newer slot clicks [makarevich_advanced_react:templates:17]
+  const ensLookupSeqRef = useRef(0);
 
   // Slash proof & drawer state
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -98,17 +98,22 @@ export function ProofBar({
   }, [selectedSlotLabel, selectedSlotHolder]);
 
   const runEnsLookup = async (labelToCheck = ensLabel, acctRaw = ensAccountInput) => {
+    const seq = ++ensLookupSeqRef.current;
     setEnsLoading(true);
     setEnsError(null);
     try {
       const candidate = acctRaw.trim() || connectedAddress || "";
       const acct: Address | null = candidate && isAddress(candidate) ? getAddress(candidate) : null;
       const res = await lookupEnsSlotOnChain(labelToCheck, acct);
+      if (seq !== ensLookupSeqRef.current) return;
       setEnsResult(res);
     } catch (err) {
+      if (seq !== ensLookupSeqRef.current) return;
       setEnsError(err instanceof Error ? err.message : "Sepolia RPC lookup failed");
     } finally {
-      setEnsLoading(false);
+      if (seq === ensLookupSeqRef.current) {
+        setEnsLoading(false);
+      }
     }
   };
 
@@ -228,19 +233,19 @@ export function ProofBar({
 
             <div className="mt-2 grid grid-cols-3 gap-1.5 font-mono text-[11px] tabular-nums">
               <div className="rounded border border-slate-800/80 bg-slate-900/50 px-2 py-1.5">
-                <div className="text-[9px] text-slate-500">REV IN</div>
+                <div className="text-[10px] font-medium text-slate-400">REV IN</div>
                 <div className="font-semibold text-emerald-300">
                   {formatTinybarsToHbar(totalInTiny, 2)}
                 </div>
               </div>
               <div className="rounded border border-slate-800/80 bg-slate-900/50 px-2 py-1.5">
-                <div className="text-[9px] text-slate-500">SPEND OUT</div>
-                <div className="font-semibold text-slate-300">
+                <div className="text-[10px] font-medium text-slate-400">SPEND OUT</div>
+                <div className="font-semibold text-slate-200">
                   {formatTinybarsToHbar(totalOutTiny, 2)}
                 </div>
               </div>
               <div className="rounded border border-slate-800/80 bg-slate-900/50 px-2 py-1.5">
-                <div className="text-[9px] text-slate-500">NET HBAR</div>
+                <div className="text-[10px] font-medium text-slate-400">NET HBAR</div>
                 <div className={`font-semibold ${netTiny >= 0 ? "text-white" : "text-rose-300"}`}>
                   {netTiny > 0 ? "+" : ""}
                   {formatTinybarsToHbar(netTiny, 2)}
@@ -286,8 +291,10 @@ export function ProofBar({
             </div>
             <button
               type="button"
+              aria-expanded={drawerOpen && drawerTab === "hcs"}
+              aria-controls="proof-drawer-panel"
               onClick={() => openDrawer("hcs")}
-              className="font-mono text-slate-400 hover:text-white cursor-pointer"
+              className="font-mono text-slate-300 hover:text-white cursor-pointer"
             >
               Feed {drawerOpen && drawerTab === "hcs" ? "▴" : "▾"}
             </button>
@@ -302,7 +309,7 @@ export function ProofBar({
                 <Search className="h-3.5 w-3.5 text-blue-400" />
                 ENSv2 Resolution
               </span>
-              <span className="font-mono text-[10px] text-slate-500">VIP_ROLE = 1&lt;&lt;64</span>
+              <span className="font-mono text-[10px] text-slate-400">VIP_ROLE = 1&lt;&lt;64</span>
             </div>
 
             <div className="mt-2 flex items-center gap-1.5">
@@ -313,7 +320,7 @@ export function ProofBar({
                   void runEnsLookup(e.target.value, ensAccountInput);
                 }}
                 aria-label="Select ENSv2 VIP subname"
-                className="rounded border border-slate-700 bg-slate-900 px-1.5 py-1 font-mono text-[11px] text-slate-100 outline-none"
+                className="rounded border border-slate-700 bg-slate-900 px-1.5 py-1 font-mono text-[11px] text-slate-100"
               >
                 {SLOT_CURVE.map((r) => (
                   <option key={r.slotId} value={r.label}>
@@ -327,7 +334,7 @@ export function ProofBar({
                 onChange={(e) => setEnsAccountInput(e.target.value)}
                 placeholder="0x… check role"
                 aria-label="Account address for ENSv2 hasRoles lookup"
-                className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-100 placeholder:text-slate-500 outline-none"
+                className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-100 placeholder:text-slate-400"
               />
               <button
                 type="button"
@@ -366,14 +373,18 @@ export function ProofBar({
                       <span className="text-slate-400">slot unowned / pruned</span>
                     )}
                   </span>
-                  <span className="text-slate-500">
-                    {ensResult.isExpired
-                      ? "expired/0"
-                      : `TTL ${formatCountdown(ensResult.expiry, nowSec)}`}
+                  <span className="text-slate-400">
+                    {ensResult.isExpired ? (
+                      "expired/0"
+                    ) : (
+                      <>
+                        TTL <LiveCountdown targetUnixSec={ensResult.expiry} expiredLabel="expired" />
+                      </>
+                    )}
                   </span>
                 </div>
               ) : (
-                <span className="text-slate-500">Reading Sepolia Subregistry…</span>
+                <span className="text-slate-400">Reading Sepolia Subregistry…</span>
               )}
             </div>
           </div>
@@ -388,7 +399,7 @@ export function ProofBar({
               Subregistry {shortenHex(CONTRACTS.sepoliaSubregistry, 6, 4)}{" "}
               <ExternalLink className="h-2.5 w-2.5" />
             </a>
-            <span className="font-mono text-slate-500">Sepolia 11155111</span>
+            <span className="font-mono text-slate-400">Sepolia 11155111</span>
           </div>
         </div>
 
@@ -401,25 +412,25 @@ export function ProofBar({
                 Honesty Bond Vault
               </span>
               <span
-                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold ${
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
                   domainParityOk
                     ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-slate-800 text-slate-400"
+                    : "bg-slate-800 text-slate-300"
                 }`}
                 title="Byte-identical cross-chain EIP-712 DOMAIN_SEPARATOR verified on Sepolia & Hedera"
               >
-                <ShieldCheck className="h-2.5 w-2.5" />
+                <ShieldCheck className="h-2.5 w-2.5" aria-hidden="true" />
                 {domainParityOk ? "EIP-712 MATCH" : "CHECKING"}
               </span>
             </div>
 
             <div className="mt-2 grid grid-cols-2 gap-1.5 font-mono text-[11px] tabular-nums">
               <div className="rounded border border-slate-800/80 bg-slate-900/50 px-2 py-1.5">
-                <div className="text-[9px] text-slate-500">ACTIVE BOND</div>
+                <div className="text-[10px] font-medium text-slate-400">ACTIVE BOND</div>
                 <div className="font-semibold text-white">{activeBondHbar} HBAR</div>
               </div>
               <div className="rounded border border-slate-800/80 bg-slate-900/50 px-2 py-1.5">
-                <div className="text-[9px] text-slate-500">BURNED (80%)</div>
+                <div className="text-[10px] font-medium text-slate-400">BURNED (80%)</div>
                 <div className="font-semibold text-rose-300">{burnedHbar} HBAR</div>
               </div>
             </div>
@@ -449,12 +460,12 @@ export function ProofBar({
               Vault {shortenHex(CONTRACTS.hederaHonestyVault, 6, 4)}{" "}
               <ExternalLink className="h-2.5 w-2.5" />
             </a>
-            <span className="font-mono text-slate-500">80% burn · 20% bounty</span>
+            <span className="font-mono text-slate-400">80% burn · 20% bounty</span>
           </div>
         </div>
       </div>
 
-      {/* Progressive Disclosure Toggle Bar */}
+      {/* Progressive Disclosure Toggle Bar [13_inclusive_components:failures:17] */}
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70 text-[11px]">
         <div className="flex flex-wrap items-center gap-1.5">
           {(
@@ -464,34 +475,42 @@ export function ProofBar({
               { id: "contracts", label: "Verified Contracts" },
               { id: "curve", label: "10-Slot Price Curve" },
             ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => openDrawer(t.id)}
-              className={`rounded-md border px-2 py-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
-                drawerOpen && drawerTab === t.id
-                  ? "border-slate-500 bg-slate-800 text-white"
-                  : "border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
+          ).map((t) => {
+            const active = drawerOpen && drawerTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                aria-expanded={active}
+                aria-pressed={active}
+                aria-controls="proof-drawer-panel"
+                onClick={() => openDrawer(t.id)}
+                className={`rounded-md border px-2 py-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                  active
+                    ? "border-slate-500 bg-slate-800 text-white"
+                    : "border-slate-800 bg-slate-900/60 text-slate-300 hover:border-slate-600 hover:text-white"
+                }`}
+              >
+                {t.label}
+              </button>
+            );
+          })}
         </div>
 
         <button
           type="button"
+          aria-expanded={drawerOpen}
+          aria-controls="proof-drawer-panel"
           onClick={() => setDrawerOpen((v) => !v)}
-          className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-slate-200 cursor-pointer"
+          className="inline-flex items-center gap-1 text-[10px] text-slate-300 hover:text-white cursor-pointer"
         >
           {drawerOpen ? (
             <>
-              Collapse details <ChevronUp className="h-3 w-3" />
+              Collapse details <ChevronUp className="h-3 w-3" aria-hidden="true" />
             </>
           ) : (
             <>
-              Inspect proofs <ChevronDown className="h-3 w-3" />
+              Inspect proofs <ChevronDown className="h-3 w-3" aria-hidden="true" />
             </>
           )}
         </button>
@@ -499,7 +518,10 @@ export function ProofBar({
 
       {/* Expandable Progressive Disclosure Drawer */}
       {drawerOpen && (
-        <div className="mt-2.5 rounded-lg border border-slate-800 bg-slate-950/90 p-3 text-xs">
+        <div
+          id="proof-drawer-panel"
+          className="mt-2.5 rounded-lg border border-slate-800 bg-slate-950/90 p-3 text-xs"
+        >
           {drawerTab === "slash" && (
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -514,14 +536,18 @@ export function ProofBar({
                     type="password"
                     value={demoToken}
                     onChange={(e) => setDemoToken(e.target.value)}
+                    aria-label="Optional X-Demo-Token for armed live bond slash"
                     placeholder="Optional X-Demo-Token (if armed)"
-                    className="rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-200 outline-none"
+                    className="rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-200 placeholder:text-slate-400"
                   />
                 )}
               </div>
 
               {slashError && (
-                <div className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
+                <div
+                  role="alert"
+                  className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200"
+                >
                   {slashError}
                 </div>
               )}
@@ -612,7 +638,11 @@ export function ProofBar({
                   </div>
 
                   {slashTxHash && (
-                    <div className="flex items-center gap-2 rounded border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 font-mono text-[10px] text-emerald-200">
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="flex items-center gap-2 rounded border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 font-mono text-[10px] text-emerald-200"
+                    >
                       <span>Submitted to Hedera Testnet:</span>
                       <a
                         href={hashscanTxUrl(slashTxHash)}
@@ -681,7 +711,7 @@ export function ProofBar({
             <div className="overflow-x-auto">
               <table className="w-full text-left font-mono text-[10px]">
                 <thead>
-                  <tr className="border-b border-slate-800 text-slate-500">
+                  <tr className="border-b border-slate-800 text-slate-400">
                     <th className="py-1 pr-3">Chain</th>
                     <th className="py-1 pr-3">Contract / Artifact</th>
                     <th className="py-1 pr-3">Address / ID</th>
@@ -772,7 +802,7 @@ export function ProofBar({
                   <div className="font-semibold text-slate-200">{row.label}</div>
                   <div className="mt-0.5 text-emerald-300">{formatUsd(row.calmUsd)} calm</div>
                   <div className="text-amber-300">{formatUsd(row.surgeUsd)} surge</div>
-                  <div className="mt-0.5 text-[9px] text-slate-500">
+                  <div className="mt-0.5 text-[10px] text-slate-400">
                     {row.calmTtlSec}s / {row.surgeTtlSec}s
                   </div>
                 </div>

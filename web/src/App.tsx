@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ExternalLink,
   RefreshCw,
@@ -6,7 +6,7 @@ import {
   Wallet,
   X,
 } from "lucide-react";
-import type { Address } from "viem";
+import { getAddress, isAddress, type Address } from "viem";
 import {
   CALM_PUBLIC_FEE_PIPS,
   CONTRACTS,
@@ -57,7 +57,14 @@ export function App() {
 
   const [onChain, setOnChain] = useState<OnChainSnapshot | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [fallbackWindowId, setFallbackWindowId] = useState(() =>
+    Math.floor(Date.now() / 1000 / WINDOW_DURATION_SEC),
+  );
+
+  // Monotonic poll guard drops stale responses when switching agentUrl mid-flight
+  const refreshSeqRef = useRef(0);
+  const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const settingsPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const [connectedAddress, setConnectedAddress] = useState<Address | null>(null);
   const [walletChainId, setWalletChainId] = useState<number | null>(null);
@@ -66,34 +73,84 @@ export function App() {
   const [selectedSlotLabel, setSelectedSlotLabel] = useState("vip-1");
   const [selectedSlotHolder, setSelectedSlotHolder] = useState<string | null>(null);
 
-  // 1-second local clock for smooth window & pass expiry countdowns
+  // Escape & outside-click dismissal for Endpoint settings popover with focus return
   useEffect(() => {
-    const id = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-    return () => clearInterval(id);
+    if (!showSettings) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowSettings(false);
+        settingsBtnRef.current?.focus();
+      }
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !settingsPopoverRef.current?.contains(target) &&
+        !settingsBtnRef.current?.contains(target)
+      ) {
+        setShowSettings(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [showSettings]);
+
+  // Keep connected wallet address & chainId synced when user switches in MetaMask/Rabby
+  useEffect(() => {
+    const provider = window.ethereum;
+    if (!provider?.on || !provider.removeListener) return;
+    const onAccountsChanged = (accounts: unknown) => {
+      const list = Array.isArray(accounts) ? accounts : [];
+      const first = typeof list[0] === "string" && isAddress(list[0]) ? getAddress(list[0]) : null;
+      setConnectedAddress(first);
+    };
+    const onChainChanged = (chainHex: unknown) => {
+      if (typeof chainHex === "string") {
+        const parsed = parseInt(chainHex, 16);
+        if (Number.isFinite(parsed)) setWalletChainId(parsed);
+      }
+    };
+    provider.on("accountsChanged", onAccountsChanged);
+    provider.on("chainChanged", onChainChanged);
+    return () => {
+      provider.removeListener?.("accountsChanged", onAccountsChanged);
+      provider.removeListener?.("chainChanged", onChainChanged);
+    };
   }, []);
 
   const refreshAll = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     setRefreshing(true);
+    setFallbackWindowId(Math.floor(Date.now() / 1000 / WINDOW_DURATION_SEC));
     try {
       const chainPromise = fetchDirectOnChainSnapshot().then((snap) => {
+        if (seq !== refreshSeqRef.current) return;
         setOnChain(snap);
       });
 
       const agentPromise = agentUrl
         ? fetchAgentSnapshot(agentUrl)
             .then((res) => {
+              if (seq !== refreshSeqRef.current) return;
               setLedger(res.ledger);
               setQuote(res.quote);
               setAgentConnected(true);
               setAgentStatusNote(res.quoteError);
             })
             .catch((err: unknown) => {
+              if (seq !== refreshSeqRef.current) return;
               setAgentConnected(false);
               setLedger(null);
               setQuote(null);
               setAgentStatusNote(err instanceof Error ? err.message : "Agent unreachable");
             })
         : Promise.resolve().then(() => {
+            if (seq !== refreshSeqRef.current) return;
             setAgentConnected(false);
             setLedger(null);
             setQuote(null);
@@ -102,7 +159,9 @@ export function App() {
 
       await Promise.allSettled([chainPromise, agentPromise]);
     } finally {
-      setRefreshing(false);
+      if (seq === refreshSeqRef.current) {
+        setRefreshing(false);
+      }
     }
   }, [agentUrl]);
 
@@ -143,7 +202,7 @@ export function App() {
   };
 
   // Merge live Agent state with direct Sepolia + Hedera RPC reads (zero fake hardcoded telemetry)
-  const windowId = quote?.windowId ?? ledger?.windowId ?? Math.floor(nowSec / WINDOW_DURATION_SEC);
+  const windowId = quote?.windowId ?? ledger?.windowId ?? fallbackWindowId;
   const windowEndsAt = quote?.windowEndsAt ?? (windowId + 1) * WINDOW_DURATION_SEC;
 
   const publicFeePips =
@@ -206,7 +265,7 @@ export function App() {
   const ethUsdPrice = onChain?.ethUsdPrice ?? 2500;
 
   return (
-    <div className="bg-grid-subtle min-h-screen w-full px-3 py-3 sm:px-5 sm:py-4">
+    <div className="bg-grid-subtle min-h-dvh w-full px-3 py-3 sm:px-5 sm:py-4">
       <div className="mx-auto flex max-w-6xl flex-col gap-3">
         {/* Compact Single-Row Header */}
         <header className="relative flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-[#0b101c]/90 px-4 py-2.5 backdrop-blur">
@@ -219,11 +278,11 @@ export function App() {
                 <h1 className="text-sm font-bold tracking-tight text-white sm:text-base">
                   FeePass Ultra
                 </h1>
-                <span className="hidden rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[9px] text-slate-300 sm:inline-block">
+                <span className="hidden rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 sm:inline-block">
                   ETHGlobal Agentic Markets
                 </span>
               </div>
-              <p className="text-[11px] text-slate-400">
+              <p className="text-[11px] text-slate-300">
                 Uniswap v4 Dynamic-Fee Tollbooth · ENSv2 VIP Passes · Hedera x402 Honesty Bond
               </p>
             </div>
@@ -232,7 +291,11 @@ export function App() {
           <div className="flex flex-wrap items-center gap-1.5">
             {/* Live Telemetry Source Badge */}
             <button
+              ref={settingsBtnRef}
               type="button"
+              aria-haspopup="dialog"
+              aria-expanded={showSettings}
+              aria-controls="agent-settings-popover"
               onClick={() => setShowSettings((v) => !v)}
               title={
                 agentConnected
@@ -246,12 +309,13 @@ export function App() {
               }`}
             >
               <span
+                aria-hidden="true"
                 className={`h-1.5 w-1.5 rounded-full ${
-                  agentConnected ? "bg-emerald-400 animate-pulse" : "bg-blue-400"
+                  agentConnected ? "bg-emerald-400 motion-safe:animate-pulse" : "bg-blue-400"
                 }`}
               />
               {agentConnected ? "LIVE AGENT" : "DIRECT ON-CHAIN RPC"}
-              <Settings2 className="h-3 w-3 opacity-75" />
+              <Settings2 className="h-3 w-3 opacity-80" aria-hidden="true" />
             </button>
 
             <button
@@ -261,7 +325,7 @@ export function App() {
               aria-label="Refresh telemetry"
               className="inline-flex items-center justify-center rounded-lg border border-slate-700/80 bg-slate-900 p-1.5 text-slate-300 hover:border-slate-500 hover:text-white disabled:opacity-50 cursor-pointer"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} aria-hidden="true" />
             </button>
 
             <a
@@ -270,15 +334,20 @@ export function App() {
               rel="noreferrer"
               className="hidden items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 hover:border-slate-500 hover:text-white sm:inline-flex"
             >
-              GitHub <ExternalLink className="h-3 w-3 opacity-70" />
+              GitHub <ExternalLink className="h-3 w-3 opacity-75" aria-hidden="true" />
             </a>
 
+            {/* Secondary ghost button so Buy Slot #N stays the single primary CTA [17a_design_systems:patterns:23] */}
             <button
               type="button"
               onClick={() => void handleConnectWallet()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 cursor-pointer"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                connectedAddress
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
+                  : "border-slate-600 bg-slate-900 text-slate-100 hover:border-slate-400 hover:bg-slate-800"
+              }`}
             >
-              <Wallet className="h-3.5 w-3.5" />
+              <Wallet className="h-3.5 w-3.5" aria-hidden="true" />
               {connectedAddress ? (
                 <span className="font-mono">
                   {shortenHex(connectedAddress, 5, 4)}
@@ -292,20 +361,30 @@ export function App() {
 
           {/* Agent URL Config Popover */}
           {showSettings && (
-            <div className="absolute right-3 top-14 z-30 w-full max-w-md rounded-xl border border-slate-700 bg-slate-950 p-3.5 shadow-2xl">
+            <div
+              ref={settingsPopoverRef}
+              id="agent-settings-popover"
+              role="dialog"
+              aria-label="Configure live x402 agent endpoint"
+              className="absolute right-3 top-14 z-30 w-full max-w-md rounded-xl border border-slate-700 bg-slate-950 p-3.5 shadow-2xl"
+            >
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-white">Live x402 Agent Endpoint</span>
                 <button
                   type="button"
-                  onClick={() => setShowSettings(false)}
-                  className="text-slate-400 hover:text-white cursor-pointer"
+                  aria-label="Close endpoint settings"
+                  onClick={() => {
+                    setShowSettings(false);
+                    settingsBtnRef.current?.focus();
+                  }}
+                  className="text-slate-300 hover:text-white cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
               </div>
-              <p className="mt-1 text-[11px] text-slate-400">
+              <p className="mt-1 text-[11px] text-slate-300">
                 Enter your deployed Render HTTPS URL (or pass{" "}
-                <code className="text-slate-200">?agent=https://…</code> in the link). Leave blank for
+                <code className="text-slate-100">?agent=https://…</code> in the link). Leave blank for
                 direct Sepolia + Hedera RPC reads.
               </p>
               <div className="mt-2 flex gap-1.5">
@@ -313,8 +392,12 @@ export function App() {
                   type="url"
                   value={agentDraft}
                   onChange={(e) => setAgentDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") handleSaveAgentUrl();
+                  }}
+                  aria-label="Agent HTTPS URL"
                   placeholder="https://feepass-ultra-agent.onrender.com"
-                  className="flex-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-white outline-none focus:border-emerald-400"
+                  className="flex-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-white placeholder:text-slate-400 focus:border-emerald-400"
                 />
                 <button
                   type="button"
@@ -329,11 +412,11 @@ export function App() {
                   Last status: {agentStatusNote}
                 </div>
               )}
-              <div className="mt-2 flex items-center justify-between text-[10px] text-slate-500">
+              <div className="mt-2 flex items-center justify-between text-[10px] text-slate-400">
                 <button
                   type="button"
                   onClick={() => setAgentDraft("http://localhost:8787")}
-                  className="underline hover:text-slate-300 cursor-pointer"
+                  className="underline hover:text-white cursor-pointer"
                 >
                   Use localhost:8787
                 </button>
@@ -342,14 +425,16 @@ export function App() {
                   onClick={() => {
                     setAgentDraft("");
                     setAgentUrl("");
+                    setUntrustedQueryAgent(false);
                     try {
                       window.localStorage.removeItem("feepass_agent_url");
                     } catch {
                       // ignore
                     }
                     setShowSettings(false);
+                    settingsBtnRef.current?.focus();
                   }}
-                  className="underline hover:text-slate-300 cursor-pointer"
+                  className="underline hover:text-white cursor-pointer"
                 >
                   Clear (Direct RPC)
                 </button>
@@ -395,10 +480,14 @@ export function App() {
         )}
 
         {walletError && (
-          <div className="flex items-center justify-between rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+          <div
+            role="alert"
+            className="flex items-center justify-between rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200"
+          >
             <span>{walletError}</span>
             <button
               type="button"
+              aria-label="Dismiss wallet notice"
               onClick={() => setWalletError(null)}
               className="text-amber-300 hover:text-white cursor-pointer"
             >
@@ -408,64 +497,63 @@ export function App() {
         )}
 
         {/* CARD 1: Top Strip — Live 10-Slot Scarcity Meter & Regime Badge */}
-        <ScarcityBar
-          windowId={windowId}
-          windowEndsAt={windowEndsAt}
-          nowSec={nowSec}
-          regime={regime}
-          publicFeePips={publicFeePips}
-          nextSlotId={nextSlotId}
-          nextPriceUsd={nextPriceUsd}
-          nextPriceHbar={nextPriceHbar}
-          ttlSec={ttlSec}
-          circuitState={circuitState}
-          priceStale={Boolean(quote?.priceStale ?? ledger?.priceStale)}
-          slots={slots}
-          selectedSlotLabel={selectedSlotLabel}
-          onSelectSlot={(label, holder) => {
-            setSelectedSlotLabel(label);
-            setSelectedSlotHolder(holder);
-          }}
-        />
+        <main className="flex flex-col gap-3">
+          <ScarcityBar
+            windowId={windowId}
+            windowEndsAt={windowEndsAt}
+            regime={regime}
+            publicFeePips={publicFeePips}
+            nextSlotId={nextSlotId}
+            nextPriceUsd={nextPriceUsd}
+            nextPriceHbar={nextPriceHbar}
+            ttlSec={ttlSec}
+            circuitState={circuitState}
+            priceStale={Boolean(quote?.priceStale ?? ledger?.priceStale)}
+            slots={slots}
+            selectedSlotLabel={selectedSlotLabel}
+            onSelectSlot={(label, holder) => {
+              setSelectedSlotLabel(label);
+              setSelectedSlotHolder(holder);
+            }}
+          />
 
-        {/* CARD 2: Center Split — Side-by-Side Swap Proof ("Feel the Savings Live") */}
-        <SwapProofCard
-          agentUrl={agentUrl}
-          agentConnected={agentConnected}
-          windowId={windowId}
-          nowSec={nowSec}
-          liveRegime={regime}
-          livePublicFeePips={publicFeePips}
-          vipFeePips={vipFeePips}
-          nextSlotId={nextSlotId}
-          nextPriceUsd={nextPriceUsd}
-          nextPriceHbar={nextPriceHbar}
-          nextPriceHbarTiny={nextPriceHbarTiny}
-          ethUsdPrice={ethUsdPrice}
-          poolLiquidity={onChain?.poolLiquidity ?? null}
-          connectedAddress={connectedAddress}
-          onConnectWallet={handleConnectWallet}
-          onPassIssued={() => void refreshAll()}
-          onOpenEndpointSettings={() => setShowSettings(true)}
-        />
+          {/* CARD 2: Center Split — Side-by-Side Swap Proof ("Feel the Savings Live") */}
+          <SwapProofCard
+            agentUrl={agentUrl}
+            agentConnected={agentConnected}
+            windowId={windowId}
+            liveRegime={regime}
+            livePublicFeePips={publicFeePips}
+            vipFeePips={vipFeePips}
+            nextSlotId={nextSlotId}
+            nextPriceUsd={nextPriceUsd}
+            nextPriceHbar={nextPriceHbar}
+            nextPriceHbarTiny={nextPriceHbarTiny}
+            ethUsdPrice={ethUsdPrice}
+            poolLiquidity={onChain?.poolLiquidity ?? null}
+            connectedAddress={connectedAddress}
+            onConnectWallet={handleConnectWallet}
+            onPassIssued={() => void refreshAll()}
+            onOpenEndpointSettings={() => setShowSettings(true)}
+          />
 
-        {/* CARD 3: Bottom Proof Bar + Progressive Disclosure Drawer */}
-        <ProofBar
-          agentUrl={agentUrl}
-          agentConnected={agentConnected}
-          ledger={ledger}
-          onChain={onChain}
-          nowSec={nowSec}
-          selectedSlotLabel={selectedSlotLabel}
-          selectedSlotHolder={selectedSlotHolder}
-          connectedAddress={connectedAddress}
-          onRefresh={() => void refreshAll()}
-        />
+          {/* CARD 3: Bottom Proof Bar + Progressive Disclosure Drawer */}
+          <ProofBar
+            agentUrl={agentUrl}
+            agentConnected={agentConnected}
+            ledger={ledger}
+            onChain={onChain}
+            selectedSlotLabel={selectedSlotLabel}
+            selectedSlotHolder={selectedSlotHolder}
+            connectedAddress={connectedAddress}
+            onRefresh={() => void refreshAll()}
+          />
+        </main>
 
-        <footer className="flex flex-wrap items-center justify-between gap-2 px-1 text-[10px] text-slate-500">
+        <footer className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-400">
           <span>
-            Sepolia <code className="text-slate-400">11155111</code> · Hedera Testnet{" "}
-            <code className="text-slate-400">296</code> · Zero-bridge EIP-712 slashing · MIT License
+            Sepolia <code className="text-slate-300">11155111</code> · Hedera Testnet{" "}
+            <code className="text-slate-300">296</code> · Zero-bridge EIP-712 slashing · MIT License
           </span>
           <span className="font-mono tabular-nums">
             HBAR/USD ≈ {onChain?.hbarUsdRate || quote?.hbarUsdRate ? `$${hbarUsdRate.toFixed(4)}` : "…"} ·

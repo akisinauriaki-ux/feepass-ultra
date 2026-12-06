@@ -1,17 +1,16 @@
 import { Activity, Clock, ShieldCheck, ShieldAlert, Zap } from "lucide-react";
 import type { LedgerSlotEntry, MarketRegime } from "../types";
 import {
-  formatCountdown,
   formatFeePct,
   formatUsd,
   getSlotCurvePriceUsd,
   shortenHex,
 } from "../lib/math";
+import { LiveCountdown } from "./LiveCountdown";
 
 interface ScarcityBarProps {
   windowId: number;
   windowEndsAt: number;
-  nowSec: number;
   regime: MarketRegime;
   publicFeePips: number;
   nextSlotId: number | null;
@@ -28,7 +27,6 @@ interface ScarcityBarProps {
 export function ScarcityBar({
   windowId,
   windowEndsAt,
-  nowSec,
   regime,
   publicFeePips,
   nextSlotId,
@@ -59,8 +57,8 @@ export function ScarcityBar({
             Win #{windowId}
           </span>
           <span className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/90 px-2 py-0.5 text-[11px] font-mono text-slate-300 tabular-nums">
-            <Clock className="h-3 w-3 text-slate-400" />
-            {formatCountdown(windowEndsAt, nowSec)}
+            <Clock className="h-3 w-3 text-slate-400" aria-hidden="true" />
+            <LiveCountdown targetUnixSec={windowEndsAt} />
           </span>
           <span
             className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
@@ -128,8 +126,7 @@ export function ScarcityBar({
           const isNext = nextSlotId === slot.slotId && isAvailable;
           const isSelected = selectedSlotLabel === slot.slotLabel;
           const slotPrice = getSlotCurvePriceUsd(slot.slotId, regime);
-          const remaining =
-            isActive && slot.sepoliaExpiry ? formatCountdown(slot.sepoliaExpiry, nowSec) : null;
+          const hasExpiry = Boolean(isActive && slot.sepoliaExpiry);
 
           let toneClass =
             "border-emerald-500/30 bg-emerald-500/[0.06] hover:border-emerald-400/70 hover:bg-emerald-500/[0.12] text-emerald-100";
@@ -139,12 +136,12 @@ export function ScarcityBar({
           if (isActive) {
             toneClass =
               "border-blue-500/50 bg-blue-500/15 hover:border-blue-400 text-blue-100";
-            dotClass = "bg-blue-400 animate-pulse";
+            dotClass = "bg-blue-400 motion-safe:animate-pulse";
             statusLabel = slot.holder ? shortenHex(slot.holder, 4, 3) : slot.status;
           } else if (isPruned) {
             toneClass =
-              "border-slate-700/80 bg-slate-800/50 hover:border-slate-500 text-slate-400";
-            dotClass = "bg-slate-500";
+              "border-slate-700/80 bg-slate-800/50 hover:border-slate-500 text-slate-300";
+            dotClass = "bg-slate-400";
             statusLabel = "PRUNED";
           } else if (slot.status === "FAILED_REFUNDABLE") {
             toneClass =
@@ -157,24 +154,28 @@ export function ScarcityBar({
             <button
               key={slot.slotId}
               type="button"
+              aria-pressed={isSelected}
               onClick={() => onSelectSlot(slot.slotLabel, slot.holder)}
               title={`${slot.ensName} · ${slot.status}${slot.holder ? ` · ${slot.holder}` : ""} — click to verify on Sepolia ENSv2`}
               className={`group relative flex flex-col items-start rounded-lg border px-2 py-1.5 text-left transition-all cursor-pointer ${toneClass} ${
-                isSelected ? "ring-1 ring-white/60" : ""
+                isSelected ? "ring-1 ring-white/70" : ""
               } ${isNext ? "border-emerald-400/80 shadow-[0_0_12px_-4px_rgba(16,185,129,0.65)]" : ""}`}
             >
               <div className="flex w-full items-center justify-between gap-1">
                 <span className="font-mono text-[11px] font-semibold tracking-tight">
                   {slot.slotLabel}
                 </span>
-                <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />
+                <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} aria-hidden="true" />
               </div>
-              <div className="mt-0.5 flex w-full items-center justify-between gap-1 font-mono text-[10px] tabular-nums opacity-90">
+              <div className="mt-0.5 flex w-full items-center justify-between gap-1 font-mono text-[10px] tabular-nums">
                 <span className="truncate">{statusLabel}</span>
-                {remaining ? (
-                  <span className="text-[9px] text-blue-200">{remaining}</span>
+                {hasExpiry && slot.sepoliaExpiry ? (
+                  <LiveCountdown
+                    targetUnixSec={slot.sepoliaExpiry}
+                    className="text-[10px] text-blue-200"
+                  />
                 ) : isNext ? (
-                  <span className="rounded bg-emerald-500/25 px-1 text-[8px] font-bold uppercase text-emerald-200">
+                  <span className="rounded bg-emerald-500/25 px-1 text-[10px] font-bold uppercase leading-tight text-emerald-200">
                     NEXT
                   </span>
                 ) : null}
@@ -184,16 +185,16 @@ export function ScarcityBar({
         })}
       </div>
 
-      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
         <div className="flex items-center gap-3">
-          <span className="inline-flex items-center gap-1">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> Available
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" /> Available
           </span>
-          <span className="inline-flex items-center gap-1">
-            <span className="h-1.5 w-1.5 rounded-full bg-blue-400" /> Active ENSv2 Role
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-1.5 w-1.5 rounded-full bg-blue-400" aria-hidden="true" /> Active ENSv2 Role
           </span>
-          <span className="inline-flex items-center gap-1">
-            <span className="h-1.5 w-1.5 rounded-full bg-slate-500" /> Auto-Pruned
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-1.5 w-1.5 rounded-full bg-slate-400" aria-hidden="true" /> Auto-Pruned
           </span>
         </div>
         <span>Max 1 slot/wallet/window (Seine Net) · Click any pill to verify live ENSv2 role</span>
