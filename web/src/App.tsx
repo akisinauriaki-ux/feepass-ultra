@@ -277,8 +277,7 @@ export function App() {
   const nextPriceUsd = quote?.priceUsd ?? getSlotCurvePriceUsd(nextSlotId ?? 1, regime);
   const nextPriceHbarTiny = quote?.priceHbarTiny ?? usdToTinybars(nextPriceUsd, hbarUsdRate);
   const nextPriceHbar =
-    quote?.priceHbar ??
-    (onChain?.hbarUsdRate ? formatTinybarsToHbar(nextPriceHbarTiny, 4) : null);
+    quote || onChain?.hbarUsdRate ? formatTinybarsToHbar(nextPriceHbarTiny, 4) : null;
   const ttlSec = quote?.ttlSec ?? (regime === "SURGE" ? 120 : 585);
   const circuitState =
     quote?.circuitState ??

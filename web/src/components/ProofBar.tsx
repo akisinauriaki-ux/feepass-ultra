@@ -186,14 +186,14 @@ export function ProofBar({
   const treasuryZone = ledger?.treasuryZone ?? (netTiny >= 0 ? "GREEN" : "RED");
 
   const activeBondHbar = ledger
-    ? ledger.activeBondHbar
+    ? formatTinybarsToHbar(ledger.activeBondTinybar, 4)
     : onChain?.activeBondTinybar !== null && onChain?.activeBondTinybar !== undefined
-      ? formatTinybarsToHbar(onChain.activeBondTinybar)
+      ? formatTinybarsToHbar(onChain.activeBondTinybar, 4)
       : "—";
   const burnedHbar = ledger
-    ? ledger.burnedHbar
+    ? formatTinybarsToHbar(ledger.burnedTinybar, 4)
     : onChain?.burnedTinybar !== null && onChain?.burnedTinybar !== undefined
-      ? formatTinybarsToHbar(onChain.burnedTinybar)
+      ? formatTinybarsToHbar(onChain.burnedTinybar, 4)
       : "—";
 
   const domainParityOk = onChain ? onChain.domainParityOk : Boolean(ledger);
